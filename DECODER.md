@@ -293,6 +293,12 @@ Lehrer: welche Register `sprd_vsp`/`vpu.ko`, die Stromdomäne und ggf. DVFS beim
 | Domänen-Freigabe | `vsp-domain-eb-syscon` = AON `0x64000004` Bit 5: gesetzt (`0x001ebdf7`) |
 | Stromsparen der Busbrücken | alle `…_SLICE_LP_EB` stehen auf `0xff`; `AP2DDR`, `DPU2DDR`, `AP2MM` ausgeschaltet: gleicher Hänger |
 
+**27.11.: DMC-MPU ausgeschlossen.** Die Firewall im Speicher-Controller (`pub_apb` `0x60000000`, Aufbau aus
+Unisocs `sprd_dmc_mpu_r3p0.c`) ist bei uns ganz aus: `MPU_SEL = 0`, vor und nach einem Decoder-Hänger keine
+Verletzung (`VIO_ADDR`/`VIO_CMD`/`MPU_INT` = 0). trustys eigene Firewall (`SEC_FIREWALL_…`) ist von Linux aus
+nicht lesbar – dafür geplant: alle Decoder-Puffer in einen eigenen reservierten Bereich legen und den
+Bereich verschieben (innerhalb/außerhalb des DMC-MPU-Fensters `0x80002000`–`0x8e900000` aus dem Original-DT).
+
 **Nächster Schritt:** Registervergleich mit dem Tester (regmap-Abzüge unter Android während ein Video
 läuft, dieselben Blöcke bei uns) – Anfrage gestellt.
 
