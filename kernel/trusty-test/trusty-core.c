@@ -13,6 +13,7 @@
  */
 
 #include <linux/arm-smccc.h>
+#include <linux/cpu.h>
 #include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -62,6 +63,11 @@ struct smc_param {
 #define SMC_RESCHEDULE
 #define SMC_AVAILABLE_CPUS 2
 #endif
+
+/* Redmi A5 test: log every standard call and its result */
+static bool spur;
+module_param(spur, bool, 0644);
+MODULE_PARM_DESC(spur, "log every trusty standard call and its result");
 
 static ulong __smc(void *param)
 {
@@ -305,12 +311,17 @@ s32 trusty_std_call32(struct device *dev, u32 smcnr, u32 a0, u32 a1, u32 a2)
 	while (ret == SM_ERR_INTERRUPTED || ret == SM_ERR_CPU_IDLE) {
 		dev_dbg(dev, "%s(0x%x 0x%x 0x%x 0x%x) interrupted\n",
 			__func__, smcnr, a0, a1, a2);
+		if (spur)
+			dev_info(dev, "spur: call 0x%x zwischendurch %d\n", smcnr, ret);
 		if (ret == SM_ERR_CPU_IDLE)
 			trusty_std_call_cpu_idle(s);
 		ret = trusty_std_call_helper(dev, SMC_SC_RESTART_LAST, 0, 0, 0);
 	}
 	dev_dbg(dev, "%s(0x%x 0x%x 0x%x 0x%x) returned 0x%x\n",
 		__func__, smcnr, a0, a1, a2, ret);
+	if (spur)
+		dev_info(dev, "spur: call 0x%x (0x%x 0x%x 0x%x) cpu %d -> %d\n",
+			 smcnr, a0, a1, a2, raw_smp_processor_id(), ret);
 
 	/* Redmi A5 test: report a trusty panic, but do not panic Linux */
 	WARN_ONCE(ret == SM_ERR_PANIC, "trusty crashed");
@@ -356,6 +367,31 @@ static ssize_t trusty_version_show(struct device *dev,
 }
 
 DEVICE_ATTR(trusty_version, 0400, trusty_version_show, NULL);
+
+/* Redmi A5 test: queue a NOP by hand; "N" = on CPU N, "-1" = on every online CPU */
+static ssize_t anklopfen_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct trusty_state *s = platform_get_drvdata(to_platform_device(dev));
+	int cpu, ret;
+
+	ret = kstrtoint(buf, 0, &cpu);
+	if (ret)
+		return ret;
+	if (cpu >= 0 && (cpu >= nr_cpu_ids || !cpu_online(cpu)))
+		return -EINVAL;
+
+	cpus_read_lock();
+	for_each_online_cpu(ret) {
+		if (cpu >= 0 && ret != cpu)
+			continue;
+		dev_info(dev, "anklopfen: NOP auf CPU %d\n", ret);
+		queue_work_on(ret, s->nop_wq, &per_cpu_ptr(s->nop_works, ret)->work);
+	}
+	cpus_read_unlock();
+	return count;
+}
+static DEVICE_ATTR_WO(anklopfen);
 
 const char *trusty_version_str_get(struct device *dev)
 {
@@ -605,6 +641,9 @@ static int trusty_probe(struct platform_device *pdev)
 		INIT_WORK(&tw->work, work_func);
 	}
 
+	if (device_create_file(&pdev->dev, &dev_attr_anklopfen))
+		dev_warn(&pdev->dev, "anklopfen nicht angelegt\n");
+
 	ret = node ? of_platform_populate(node, NULL, NULL, &pdev->dev) : 0;
 	if (ret < 0) {
 		dev_err(&pdev->dev, "Failed to add children: %d\n", ret);
@@ -614,6 +653,7 @@ static int trusty_probe(struct platform_device *pdev)
 	return 0;
 
 err_add_children:
+	device_remove_file(&pdev->dev, &dev_attr_anklopfen);
 	for_each_possible_cpu(cpu) {
 		struct trusty_work *tw = per_cpu_ptr(s->nop_works, cpu);
 
@@ -639,6 +679,8 @@ static void trusty_remove(struct platform_device *pdev)
 {
 	unsigned int cpu;
 	struct trusty_state *s = platform_get_drvdata(pdev);
+
+	device_remove_file(&pdev->dev, &dev_attr_anklopfen);
 
 	device_for_each_child(&pdev->dev, NULL, trusty_remove_child);
 

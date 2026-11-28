@@ -79,3 +79,35 @@ offline und es entsteht keine Gerätedatei.
 | Stabilität | kein Absturz, Handy läuft weiter |
 
 Falsche Reihenfolge (zuerst `trusty-virtio`): Ringe werden angelegt, aber kein „is online“ und keine Gerätedatei.
+
+## Etappe 4: `kernelbootcp` und Sensorhub-Start (25.–27.11.)
+
+**Wachhalten während trusty arbeitet (`trusty-ipc.c`):** trusty legt bei manchen Anfragen eine Pause ein
+(`kernelbootcp`: „sleep 50ms“). Sein Zeitgeber läuft auf einem CPU-Kern, und der Tiefschlaf `cpu-pd-lit`
+schaltet den Kern ab – trusty wacht dann nie wieder auf. Unisocs Android-Kernel fragt trusty dafür vor jedem
+Tiefschlaf (Android-eigener Haken im PSCI-Code). Hier stattdessen der normale Linux-Weg: Solange auf einem
+Kanal von `/dev/trusty-ipc-devN` eine Anfrage (Verbinden oder Nachricht) unbeantwortet ist, setzt
+`trusty-ipc` eine PM-QoS-Anforderung (CPU-Latenz 0) und hebt sie bei der Antwort, bei Verbindungsabbruch
+oder beim Schließen wieder auf.
+
+- Schalter `wach_halten` (Voreinstellung an), Zähler `wach_mal`, gerade wartende Kanäle `wach_offen`
+  (`/sys/module/trusty_ipc/parameters/`)
+- Gemessen: `UNLOCK_DDR` beantwortet, danach 285 Tiefschlaf-Phasen in 5 s, `wach_offen` = 0
+
+**Werkzeuge für die Fehlersuche** (nicht für den Normalbetrieb):
+- `trusty-core.c`: Schalter `spur=1` (jeder Aufruf an trusty mit Ergebnis ins Log) und
+  `/sys/devices/platform/trusty/anklopfen` (`echo N` = NOP auf CPU N, `echo -1` = auf allen CPUs)
+- `trusty-pm.c`: erster Versuch über die `cpu_pm`-Kette (`SMC_FC_CPU_CAN_DOWN`). Reichte nur mit `alle=1`,
+  und das heißt in Wahrheit „Tiefschlaf immer aus“ (für fremde CPUs meldet trusty immer „resident“).
+  Durch `wach_halten` überholt, **nicht laden**; bleibt als Nachweis im Repo.
+
+**Ablauf für den Sensorhub** mit `werkzeuge/handy/kbc.py` (Nachrichtenformat siehe SENSORHUB.md):
+
+    for m in trusty trusty-irq trusty-log trusty-ipc trusty-virtio; do insmod $m.ko; done
+    python3 kbc.py ddr        # UNLOCK_DDR, Ladeart 1: trusty haelt den M4, oeffnet die DDR-Firewall
+    modprobe sprd_pmsys       # Ottos Treiber laedt Startcode (IRAM) und pm_sys (ganze Partition) in den Speicher
+    python3 kbc.py zustand    # nur lesen: Startbit, vbmeta "AVB0" bei 0xc9000, Fusszeile "AVBf" am Ende
+    python3 kbc.py pruefen    # VERIFY_ALL: trusty prueft die Signatur und startet den M4
+
+Ergebnis 27.11. auf Handy 2: `kbc_verify_all_avb2() ret = 0`, `SEC_KBC_START_CP`: Startbit `0x8c` 1 → 0,
+Antwort `0x1`. Der M4 meldet sich danach aber noch nicht beim Sensorhub-Treiber (siehe SENSORHUB.md).

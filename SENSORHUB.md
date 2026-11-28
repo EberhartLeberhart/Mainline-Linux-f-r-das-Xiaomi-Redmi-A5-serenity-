@@ -105,7 +105,7 @@ die Kanäle (trusty-IPC). Vorbild ist Androids `drivers/trusty` (GPL) bzw. Uniso
 | 1 | Grundtreiber ✅ 24.11. | „Unisoc TEE v2.1.1“, API-Version 2 (Testmodul `kernel/trusty-test`) |
 | 2 | Interrupts und Log ✅ 24.11. | Knoten `/trusty` (`TRUSTY=1` im Rezept), trusty-irq meldet SGI 13 an, trusty-log teilt 16 KB Log-Speicher; erste Standard-Calls laufen sauber |
 | 3 | IPC ✅ 24.11. | Knoten `/trusty/virtio`, Kanal „is online“, `/dev/trusty-ipc-dev0` da; virtio-ID 13 auf private ID umgelegt (13 ist in Mainline der Speicher-Ballon); `trusty-ipc` muss vor `trusty-virtio` geladen werden |
-| 4 | `kernelbootcp` 🔶 seit 25.11. | Verbindung ✅, Nachrichtenformat ✅, `UNLOCK_DDR` beantwortet ✅ (siehe unten); offen: `VERIFY_ALL` mit pm_sys, Tiefschlaf-Abfrage im Treiber |
+| 4 | `kernelbootcp` ✅ 27.11. | Verbindung, Nachrichtenformat, `UNLOCK_DDR`, `VERIFY_ALL` mit pm_sys; Tiefschlaf-Problem stromsparend gelöst (`trusty-ipc` hält die CPUs nur während offener Anfragen wach) |
 | 5 | Sensorhub starten | Sensoren als IIO-Geräte |
 
 Grundsätze: offizielle Schnittstelle, unveränderte Original-Firmware, trusty entscheidet selbst. Kein
@@ -185,3 +185,29 @@ Zweimal mit geladenem `trusty-pm alle=1`: `synchronous external abort` in `sprd_
 16 s nach dem Laden ohne `UNLOCK_DDR`. `UNLOCK_DDR` ist also nicht die Ursache. Zwei Läufe à 5 Minuten
 (ohne trusty / mit `trusty-pm alle=1`) ohne Absturz. Zusammenhang mit trusty noch unklar ❓ – längere
 Läufe nötig. Der CPU-Fix (Patch 0059, `couple_clusters = Y`) ist auf dem Testkernel aktiv.
+
+### `wach_halten` statt `trusty-pm` (27.11.)
+
+`trusty-ipc` setzt eine PM-QoS-Anforderung (CPU-Latenz 0), solange auf einem Kanal eine Anfrage an trusty
+unbeantwortet ist, und hebt sie bei der Antwort wieder auf. Ergebnis: `UNLOCK_DDR` beantwortet ohne
+`trusty-pm` und ohne Handbehelf, `wach_mal 2` (Verbinden + Nachricht), `wach_offen 0` danach, im Leerlauf
+285 Tiefschlaf-Phasen in 5 s. `trusty-pm` ist damit überholt.
+
+## Etappe 5: Sensorhub starten (27.11.)
+
+Ablauf wie Android: `UNLOCK_DDR` → Ottos `sprd_pmsys` lädt Startcode (IRAM) und `pm_sys.bin` (die **ganze**
+Partition, 1 MB, mit vbmeta bei `0xc9000` und Fußzeile am Ende) → `VERIFY_ALL` mit dem pmsys-Eintrag
+(`0x88040000`, Länge `0x200000` aus `modem_sp_info.xml`, AVB-Fußzeile, Name `pm_sys`).
+
+| Schritt | Ergebnis |
+|---|---|
+| Speicher vor der Prüfung | Startcode im IRAM richtig, `AVB0` bei `0xc9000`, `AVBf` am Ende |
+| `VERIFY_ALL` | `kbc_verify_all_avb2() ret = 0` – Signatur gültig |
+| danach in trusty | `SEC_KBC_START_CP`: Startbit `0x8c` 1 → 0 (trusty selbst löst den Reset), `SEC_PREPARE_FIREWALL_DATA() ret = 0`, Antwort `0x1` |
+| Sensorhub-Treiber | **keine Antwort**: auch nach Neuladen von `sprd_shub` (fragt `GET_FWVERSION`, erst die Antwort löst die Sensorliste aus) keine Sensoren, Mailbox still |
+| danach | Handy hing sich später auf (Bericht noch nicht ausgewertet) |
+
+**Offen ❓:** Warum meldet sich der M4 nicht? Kandidaten: Startcode wurde bei uns **vor** `UNLOCK_DDR`
+geschrieben (Android: danach); SIPC-Kanäle von Linux beim Hochfahren angelegt, als der M4 noch im Reset war;
+Mailbox-Kanal. Nächster Schritt: Ottos Treiber erst nach `UNLOCK_DDR` laden, SIPC-Kopf vor/nach dem Start
+vergleichen, Absturzbericht auswerten.

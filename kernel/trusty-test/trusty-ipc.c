@@ -29,6 +29,8 @@
 #include <linux/virtio.h>
 #include <linux/virtio_ids.h>
 #include <linux/virtio_config.h>
+#include <linux/pm_qos.h>
+#include <linux/atomic.h>
 #include <linux/trusty/trusty_ipc.h>
 #include "trusty.h"
 
@@ -826,6 +828,7 @@ enum tipc_msg_state {
 };
 
 struct tipc_dn_chan {
+	int wach;	/* Redmi A5: this channel waits for an answer from trusty */
 	int state;
 	enum tipc_msg_state msg_state;
 	struct mutex lock; /* protects rx_msg_queue list and channel state */
@@ -834,6 +837,56 @@ struct tipc_dn_chan {
 	struct completion reply_comp;
 	struct list_head rx_msg_queue;
 };
+
+/*
+ * Redmi A5 (UMS9230): keep the CPUs out of deep idle while a request to
+ * trusty is still unanswered.
+ *
+ * trusty may pause in the middle of a request (kernelbootcp: "sleep 50ms").
+ * Its timer lives on a CPU core, and the deep idle state "cpu-pd-lit" powers
+ * the core down, so trusty never wakes up again. Unisoc's Android kernel
+ * asks trusty before every CPU suspend (vendor hook in PSCI). Here we use the
+ * normal Linux way instead: a CPU latency PM QoS request of 0 only while at
+ * least one channel waits for trusty. Measured: with deep idle off, trusty
+ * answers; asking SMC_FC_CPU_CAN_DOWN per CPU from a cpu_pm notifier was not
+ * enough (see SENSORHUB.md).
+ */
+static bool wach_halten = true;
+module_param(wach_halten, bool, 0644);
+MODULE_PARM_DESC(wach_halten, "keep CPUs out of deep idle while a request to trusty is unanswered");
+
+static atomic_t wach_offen = ATOMIC_INIT(0);	/* channels waiting for trusty */
+static unsigned long wach_mal;			/* how often deep idle was blocked */
+module_param(wach_mal, ulong, 0444);
+MODULE_PARM_DESC(wach_mal, "how often deep idle was blocked for a request to trusty");
+
+static struct pm_qos_request wach_qos;
+
+static int wach_offen_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%d\n", atomic_read(&wach_offen));
+}
+static const struct kernel_param_ops wach_offen_ops = { .get = wach_offen_get };
+module_param_cb(wach_offen, &wach_offen_ops, NULL, 0444);
+MODULE_PARM_DESC(wach_offen, "channels currently waiting for trusty");
+
+static void dn_wach_an(struct tipc_dn_chan *dn)
+{
+	if (!wach_halten || xchg(&dn->wach, 1))
+		return;
+	if (atomic_inc_return(&wach_offen) == 1) {
+		WRITE_ONCE(wach_mal, READ_ONCE(wach_mal) + 1);
+		cpu_latency_qos_update_request(&wach_qos, 0);
+	}
+}
+
+static void dn_wach_aus(struct tipc_dn_chan *dn)
+{
+	if (!xchg(&dn->wach, 0))
+		return;
+	if (atomic_dec_and_test(&wach_offen))
+		cpu_latency_qos_update_request(&wach_qos, PM_QOS_DEFAULT_VALUE);
+}
 
 static int dn_wait_for_reply(struct tipc_dn_chan *dn, int timeout)
 {
@@ -884,6 +937,7 @@ static struct tipc_msg_buf *dn_handle_msg(void *data,
 			if (!(flag & TIPC_DATA_MSG_F_NEXT)) {
 				wake_up_interruptible(&dn->readq);
 				dn->msg_state = TIPC_DATA_MSG_READY;
+				dn_wach_aus(dn);	/* answer is here */
 			}
 		} else {
 			/*
@@ -914,6 +968,7 @@ static void dn_disconnected(struct tipc_dn_chan *dn)
 {
 	mutex_lock(&dn->lock);
 	dn->state = TIPC_DISCONNECTED;
+	dn_wach_aus(dn);
 
 	/* complete all pending  */
 	complete(&dn->reply_comp);
@@ -930,6 +985,7 @@ static void dn_shutdown(struct tipc_dn_chan *dn)
 
 	/* set state to STALE */
 	dn->state = TIPC_STALE;
+	dn_wach_aus(dn);
 
 	/* complete all pending  */
 	complete(&dn->reply_comp);
@@ -1053,12 +1109,17 @@ static int dn_connect_ioctl(struct tipc_dn_chan *dn, char __user *usr_name)
 	name[sizeof(name)-1] = '\0';
 
 	/* send connect request */
+	dn_wach_an(dn);
 	err = tipc_chan_connect(dn->chan, name);
-	if (err)
+	if (err) {
+		dn_wach_aus(dn);
 		return err;
+	}
 
 	/* and wait for reply */
-	return dn_wait_for_reply(dn, REPLY_TIMEOUT);
+	err = dn_wait_for_reply(dn, REPLY_TIMEOUT);
+	dn_wach_aus(dn);
+	return err;
 }
 
 static long tipc_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
@@ -1260,10 +1321,13 @@ static ssize_t tipc_write_iter(struct kiocb *iocb, struct iov_iter *iter)
 		list_add_tail(&txbuf->node, msg_buf_list);
 	}
 
-	/* queue message */
+	/* queue message; keep CPUs awake until the answer is here */
+	dn_wach_an(dn);
 	ret = tipc_chan_queue_msg_list(dn->chan, msg_buf_list);
-	if (ret)
+	if (ret) {
+		dn_wach_aus(dn);
 		goto err_out;
+	}
 
 	return copyed_len;
 
@@ -1310,6 +1374,7 @@ static int tipc_release(struct inode *inode, struct file *filp)
 	struct tipc_dn_chan *dn = filp->private_data;
 
 	dn_shutdown(dn);
+	dn_wach_aus(dn);
 
 	/* free all pending buffers */
 	_free_msg_buf_list(&dn->rx_msg_queue);
@@ -1934,6 +1999,8 @@ static int __init tipc_init(void)
 		return ret;
 	}
 
+	cpu_latency_qos_add_request(&wach_qos, PM_QOS_DEFAULT_VALUE);
+
 	tipc_major = MAJOR(dev);
 	tipc_class = class_create(TRUSTY_IPC_NAME);
 	if (IS_ERR(tipc_class)) {
@@ -1955,6 +2022,7 @@ err_register_virtio_drv:
 
 err_class_create:
 	unregister_chrdev_region(dev, MAX_DEVICES);
+	cpu_latency_qos_remove_request(&wach_qos);
 	return ret;
 }
 
@@ -1963,6 +2031,7 @@ static void __exit tipc_exit(void)
 	unregister_virtio_driver(&virtio_tipc_driver);
 	class_destroy(tipc_class);
 	unregister_chrdev_region(MKDEV(tipc_major, 0), MAX_DEVICES);
+	cpu_latency_qos_remove_request(&wach_qos);
 }
 
 /* We need to init this early */
