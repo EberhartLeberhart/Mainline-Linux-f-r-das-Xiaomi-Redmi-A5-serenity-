@@ -1,0 +1,540 @@
+From aa66da2e813183d592a9dbeb9e35fd4081e956aa Mon Sep 17 00:00:00 2001
+From: EberhartLeberhart <EberhartLeberhart@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 21:31:23 +0100
+Subject: [PATCH] iio: sprd_shub: board ID, full sensor list and single-value
+ reads
+
+Changes found while bringing up the sensor hub of the Redmi A5
+(serenity, UMS9230E), whose hub firmware is version 20260128:
+
+- The hub serves several board variants and reports no sensors until
+  it knows the board ID. The vendor kernel takes the first character
+  after "rfboard.id=" in /chosen/bootargs and sends it as a 2-byte
+  string with command 0xd5. Do the same (board_id= overrides it), then
+  ask for the sensor count (0xcf) and the sensor list (0x09).
+- The hub answers 0x09 with one packet holding all entries (76 bytes
+  each). Register every entry instead of only the first one and log
+  model and vendor.
+- Add in_*_raw to the accelerometer and magnetometer. The first read
+  switches the sensor on, it is switched off again nachlauf_s seconds
+  (default 3) after the last read. This lets iio-sensor-proxy use its
+  polling driver, as the hub has no IIO trigger.
+- Read the mount matrix from the "mount-matrix" property of the
+  shub_main node if present; the default is kept otherwise. The default
+  is correct for the Redmi A5 (checked with monitor-sensor).
+- Debugging aids: protokoll=1 logs all commands, the root-only sysfs
+  file "befehl" sends raw messages to the hub.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01723k6Vvs7tZtpqfwBFvkQe
+---
+ drivers/iio/accel/sprd_shub_accel.c       |  12 +-
+ drivers/iio/common/sprd_shub/sprd_shub.c  | 281 +++++++++++++++++++++-
+ drivers/iio/magnetometer/sprd_shub_magn.c |   6 +
+ include/linux/iio/common/sprd_shub.h      |   7 +
+ 4 files changed, 290 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/iio/accel/sprd_shub_accel.c b/drivers/iio/accel/sprd_shub_accel.c
+index c2f0e7b..3b4a5ca 100644
+--- a/drivers/iio/accel/sprd_shub_accel.c
++++ b/drivers/iio/accel/sprd_shub_accel.c
+@@ -27,7 +27,8 @@ static const struct iio_chan_spec shub_accel_iio_channels[] = {
+ 			.storagebits = 32,
+ 			.endianness = IIO_CPU,
+ 		},
+-		.info_mask_separate = BIT(IIO_CHAN_INFO_CALIBBIAS),
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
++				      BIT(IIO_CHAN_INFO_CALIBBIAS),
+ 		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE) |
+ 					    BIT(IIO_CHAN_INFO_SAMP_FREQ),
+ 		.ext_info = shub_accel_ext_info,
+@@ -43,7 +44,8 @@ static const struct iio_chan_spec shub_accel_iio_channels[] = {
+ 			.storagebits = 32,
+ 			.endianness = IIO_CPU,
+ 		},
+-		.info_mask_separate = BIT(IIO_CHAN_INFO_CALIBBIAS),
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
++				      BIT(IIO_CHAN_INFO_CALIBBIAS),
+ 		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE) |
+ 					    BIT(IIO_CHAN_INFO_SAMP_FREQ),
+ 		.ext_info = shub_accel_ext_info,
+@@ -59,7 +61,8 @@ static const struct iio_chan_spec shub_accel_iio_channels[] = {
+ 			.storagebits = 32,
+ 			.endianness = IIO_CPU,
+ 		},
+-		.info_mask_separate = BIT(IIO_CHAN_INFO_CALIBBIAS),
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
++				      BIT(IIO_CHAN_INFO_CALIBBIAS),
+ 		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE) |
+ 					    BIT(IIO_CHAN_INFO_SAMP_FREQ),
+ 		.ext_info = shub_accel_ext_info,
+@@ -84,6 +87,9 @@ static int shub_accel_read_raw(struct iio_dev *iio_dev,
+ 	int ret;
+ 
+ 	switch (mask) {
++	case IIO_CHAN_INFO_RAW:
++		return sprd_shub_read_raw_axis(iio_dev, chan->scan_index, val);
++
+ 	case IIO_CHAN_INFO_CALIBBIAS:
+ 		ret = sprd_shub_calib_read(iio_dev, chan->scan_index, val);
+ 		if (ret)
+diff --git a/drivers/iio/common/sprd_shub/sprd_shub.c b/drivers/iio/common/sprd_shub/sprd_shub.c
+index 1c6ec70..6c1b945 100644
+--- a/drivers/iio/common/sprd_shub/sprd_shub.c
++++ b/drivers/iio/common/sprd_shub/sprd_shub.c
+@@ -10,6 +10,52 @@
+ #include <linux/platform_device.h>
+ #include <linux/rpmsg.h>
+ #include <linux/unaligned.h>
++#include <linux/moduleparam.h>
++#include <linux/delay.h>
++#include <linux/property.h>
++#include <linux/wait.h>
++#include <linux/workqueue.h>
++#include <linux/of.h>
++#include <linux/sysfs.h>
++
++/*
++ * Debugging aids (Redmi A5 port):
++ *  - protokoll=1 logs every command sent to and received from the hub
++ *    (measurement events excluded)
++ *  - write "<sensor> <type> [payload bytes]" (hex) to the root-only sysfs
++ *    file "befehl" of the shub_main rpmsg device to send a raw message
++ */
++static bool protokoll;
++module_param(protokoll, bool, 0644);
++MODULE_PARM_DESC(protokoll, "log every sensor hub command (default off)");
++
++/*
++ * The hub firmware serves several board variants and only reports its
++ * sensors after it has been told the board ID. The vendor kernel takes
++ * the first character after "rfboard.id=" in /chosen/bootargs (set by
++ * the bootloader) and sends it with command 0xd5 as a 2-byte string.
++ * board_id= overrides the value found in the device tree.
++ */
++/*
++ * Seconds a sensor stays on after the last single-value read (in_*_raw).
++ * Tools like iio-sensor-proxy poll these files; when nobody reads them,
++ * the sensor is switched off again to save power.
++ */
++static unsigned int nachlauf_s = 3;
++module_param(nachlauf_s, uint, 0644);
++MODULE_PARM_DESC(nachlauf_s, "seconds a sensor stays on after the last raw read (default 3)");
++
++/*
++ * Mount matrix: taken from the "mount-matrix" property of the shub_main
++ * device tree node if present, otherwise the default below. The hub
++ * reports Android-style axes (+g on the axis pointing up); the default
++ * turns them into what iio-sensor-proxy expects. Checked on the Redmi A5
++ * with monitor-sensor on 28.11.2026.
++ */
++
++static char *board_id;
++module_param(board_id, charp, 0444);
++MODULE_PARM_DESC(board_id, "board ID for the hub (default: rfboard.id= from /chosen/bootargs)");
+ 
+ #define SHUB_MSG_MAGIC_CHAR		'~'
+ #define SHUB_MSG_MAGIC_COUNT		4
+@@ -79,6 +125,8 @@ enum {
+ 	SHUB_CMD_SET_TIMESYNC = 0xc4,
+ 	SHUB_CMD_GET_CALIB_DATA = 0xc6,
+ 	SHUB_CMD_GET_FWVERSION = 0xcd,
++	SHUB_CMD_GET_SENSOR_COUNT = 0xcf,
++	SHUB_CMD_SET_BOARD_ID = 0xd5,
+ };
+ 
+ enum shub_msg_rx_state {
+@@ -94,11 +142,12 @@ struct sprd_shub {
+ 	enum shub_msg_rx_state rx_state;
+ 	size_t rx_pos;
+ 	struct shub_msg_hdr rx_hdr;
+-	u8 rx_data[256];
++	u8 rx_data[1280];
+ 
+ 	struct delayed_work init_work;
+ 	spinlock_t lock;
+ 	struct idr sensors;
++	struct iio_mount_matrix mount_matrix;
+ };
+ 
+ struct sprd_shub_sensor {
+@@ -106,8 +155,21 @@ struct sprd_shub_sensor {
+ 	struct platform_device *pdev;
+ 	struct work_struct reg_work;
+ 	u8 id;
++
++	/* single-value reads (in_*_raw) */
++	struct mutex poll_lock;		/* protects poll_on */
++	bool poll_on;
++	struct delayed_work off_work;
++	wait_queue_head_t sample_wq;
++	bool have_sample;		/* protected by shub->lock */
++	s32 last[3];			/* protected by shub->lock */
+ };
+ 
++static s32 shub_float_to_int(u32 float32);
++static int shub_send_msg(struct sprd_shub *shub, u8 sensor, u8 type,
++			 void *data, size_t data_size);
++static void shub_sensor_off_work(struct work_struct *work);
++
+ static u16 shub_msg_checksum(const void *data, size_t len)
+ {
+ 	const __be16 *buf = data;
+@@ -175,6 +237,9 @@ static void shub_add_sensor(struct sprd_shub *shub, u8 sensor_id)
+ 	sensor->shub = shub;
+ 	sensor->id = sensor_id;
+ 	INIT_WORK(&sensor->reg_work, shub_sensor_register);
++	mutex_init(&sensor->poll_lock);
++	INIT_DELAYED_WORK(&sensor->off_work, shub_sensor_off_work);
++	init_waitqueue_head(&sensor->sample_wq);
+ 
+ 	spin_lock_irqsave(&shub->lock, flags);
+ 	ret = idr_alloc(&shub->sensors, sensor, sensor_id, sensor_id + 1, GFP_ATOMIC);
+@@ -189,10 +254,20 @@ static void shub_add_sensor(struct sprd_shub *shub, u8 sensor_id)
+ 
+ static void shub_handle_sensor_info(struct sprd_shub *shub)
+ {
+-	struct shub_sensor_info *info = (void *)shub->rx_data;
+-	u8 sensor_id = le32_to_cpu(info->handle);
+-
+-	shub_add_sensor(shub, sensor_id);
++	size_t len = min_t(size_t, be16_to_cpu(shub->rx_hdr.length),
++			   sizeof(shub->rx_data));
++	size_t i, n = len / sizeof(struct shub_sensor_info);
++
++	/* The hub answers with one packet holding the whole list. */
++	for (i = 0; i < n; i++) {
++		struct shub_sensor_info *info =
++			(void *)shub->rx_data + i * sizeof(*info);
++		u8 sensor_id = le32_to_cpu(info->handle);
++
++		dev_info(shub->dev, "Sensor %zu: %.20s (%.20s), Handle %u\n",
++			 i + 1, info->model, info->manufacturer, sensor_id);
++		shub_add_sensor(shub, sensor_id);
++	}
+ }
+ 
+ static void shub_handle_data(struct sprd_shub *shub)
+@@ -209,6 +284,12 @@ static void shub_handle_data(struct sprd_shub *shub)
+ 	if (!sensor || !sensor->pdev)
+ 		goto out;
+ 
++	sensor->last[0] = shub_float_to_int(get_unaligned_le32(&evt->data[0]));
++	sensor->last[1] = shub_float_to_int(get_unaligned_le32(&evt->data[4]));
++	sensor->last[2] = shub_float_to_int(get_unaligned_le32(&evt->data[8]));
++	sensor->have_sample = true;
++	wake_up(&sensor->sample_wq);
++
+ 	iio_dev = platform_get_drvdata(sensor->pdev);
+ 	if (!iio_dev)
+ 		goto out;
+@@ -222,9 +303,23 @@ out:
+ 
+ static void shub_handle_msg(struct sprd_shub *shub)
+ {
+-	dev_dbg(shub->dev, "event: 0x%02x 0x%02x, data size 0x%04x\n",
+-		shub->rx_hdr.sensor, shub->rx_hdr.type,
+-		be16_to_cpu(shub->rx_hdr.length));
++	u16 len = be16_to_cpu(shub->rx_hdr.length);
++
++	/* measurement events would flood the log */
++	if (protokoll && shub->rx_hdr.type != SHUB_EVT_DATA)
++		dev_info(shub->dev, "empfangen: sensor 0x%02x typ 0x%02x, %u Bytes: %*ph\n",
++			 shub->rx_hdr.sensor, shub->rx_hdr.type, len,
++			 (int)min_t(size_t, len, min_t(size_t, sizeof(shub->rx_data), 32)),
++			 shub->rx_data);
++
++	if (shub->rx_hdr.type == SHUB_CMD_GET_SENSOR_COUNT && len >= 4)
++		dev_info(shub->dev, "Der Hub meldet %u Sensoren\n",
++			 get_unaligned_le32(shub->rx_data));
++
++	if (shub->rx_hdr.type == SHUB_CMD_GET_FWVERSION && len >= 4)
++		dev_info(shub->dev, "Firmware-Version des Hubs: %u (0x%08x)\n",
++			 get_unaligned_le32(shub->rx_data),
++			 get_unaligned_le32(shub->rx_data));
+ 
+ 	switch (shub->rx_hdr.type) {
+ 	case SHUB_EVT_DATA:
+@@ -326,8 +421,10 @@ static int shub_send_msg(struct sprd_shub *shub, u8 sensor, u8 type,
+ 		data_size = 1;
+ 	}
+ 
+-	dev_dbg(shub->dev, "send command: 0x%02x 0x%02x, data size 0x%04zx\n",
+-		sensor, type, data_size);
++	if (protokoll && type != SHUB_CMD_SET_BATCH)
++		dev_info(shub->dev, "gesendet: sensor 0x%02x typ 0x%02x, %zu Bytes: %*ph\n",
++			 sensor, type, data_size,
++			 (int)min_t(size_t, data_size, 32), data);
+ 
+ 	memset(hdr.magic, SHUB_MSG_MAGIC_CHAR, SHUB_MSG_MAGIC_COUNT);
+ 	hdr.sensor = sensor;
+@@ -409,9 +506,81 @@ static int shub_sensor_postdisable(struct iio_dev *iio_dev)
+ 	struct sprd_shub_sensor *sensor = priv->sensor;
+ 	struct sprd_shub *shub = sensor->shub;
+ 
++	mutex_lock(&sensor->poll_lock);
++	sensor->poll_on = false;
++	mutex_unlock(&sensor->poll_lock);
++
+ 	return shub_send_msg(shub, 100 + sensor->id, SHUB_CMD_DISABLE, NULL, 0);
+ }
+ 
++static void shub_sensor_off_work(struct work_struct *work)
++{
++	struct sprd_shub_sensor *sensor =
++		container_of(to_delayed_work(work), struct sprd_shub_sensor, off_work);
++	struct iio_dev *iio_dev = sensor->pdev ? platform_get_drvdata(sensor->pdev) : NULL;
++
++	mutex_lock(&sensor->poll_lock);
++	if (sensor->poll_on && !(iio_dev && iio_buffer_enabled(iio_dev))) {
++		shub_send_msg(sensor->shub, 100 + sensor->id, SHUB_CMD_DISABLE, NULL, 0);
++		sensor->poll_on = false;
++	}
++	mutex_unlock(&sensor->poll_lock);
++}
++
++int sprd_shub_read_raw_axis(struct iio_dev *iio_dev, int axis, int *val)
++{
++	struct sprd_shub_sensor_priv *priv = iio_priv(iio_dev);
++	struct sprd_shub_sensor *sensor = priv->sensor;
++	struct sprd_shub *shub = sensor->shub;
++	struct shub_batch_cmd batch_cmd = {
++		.sample_interval_us = cpu_to_le32(sprd_shub_intervals[priv->freq_idx]),
++		.batch_interval_us = 0,
++	};
++	long left;
++	int ret = 0;
++
++	if (axis < 0 || axis > 2)
++		return -EINVAL;
++
++	mutex_lock(&sensor->poll_lock);
++	if (!sensor->poll_on && !iio_buffer_enabled(iio_dev)) {
++		spin_lock_irq(&shub->lock);
++		sensor->have_sample = false;
++		spin_unlock_irq(&shub->lock);
++
++		ret = shub_send_msg(shub, 100 + sensor->id, SHUB_CMD_SET_BATCH,
++				    &batch_cmd, sizeof(batch_cmd));
++		if (!ret)
++			ret = shub_send_msg(shub, 100 + sensor->id,
++					    SHUB_CMD_ENABLE, NULL, 0);
++		if (!ret)
++			sensor->poll_on = true;
++	}
++	mutex_unlock(&sensor->poll_lock);
++	if (ret)
++		return ret;
++
++	mod_delayed_work(system_wq, &sensor->off_work, nachlauf_s * HZ);
++
++	/*
++	 * First sample after switching on: the hub needs a bit more than a
++	 * second (measured 28.11.2026), so wait up to three seconds.
++	 */
++	left = wait_event_interruptible_timeout(sensor->sample_wq,
++						READ_ONCE(sensor->have_sample), 3 * HZ);
++	if (left < 0)
++		return left;
++	if (!left)
++		return -EAGAIN;
++
++	spin_lock_irq(&shub->lock);
++	*val = sensor->last[axis];
++	spin_unlock_irq(&shub->lock);
++
++	return IIO_VAL_INT;
++}
++EXPORT_SYMBOL_GPL(sprd_shub_read_raw_axis);
++
+ const struct iio_buffer_setup_ops sprd_shub_buffer_ops = {
+ 	.postenable = &shub_sensor_postenable,
+ 	.postdisable = &shub_sensor_postdisable
+@@ -430,7 +599,9 @@ const struct iio_mount_matrix *
+ sprd_shub_get_mount_matrix(const struct iio_dev *iio_dev,
+ 			   const struct iio_chan_spec *chan)
+ {
+-	return &shub_default_mount_matrix;
++	struct sprd_shub_sensor_priv *priv = iio_priv(iio_dev);
++
++	return &priv->sensor->shub->mount_matrix;
+ }
+ EXPORT_SYMBOL_GPL(sprd_shub_get_mount_matrix);
+ 
+@@ -583,13 +754,78 @@ static void shub_initialize(struct work_struct *work)
+ 	struct sprd_shub *shub = container_of(to_delayed_work(work),
+ 					      struct sprd_shub, init_work);
+ 
++	struct device_node *chosen;
++	const char *bootargs = NULL, *p = NULL;
++	u8 board[2] = { 0, 0 };
++
++	if (board_id && *board_id) {
++		board[0] = board_id[0];
++	} else {
++		chosen = of_find_node_by_path("/chosen");
++		if (chosen && !of_property_read_string(chosen, "bootargs", &bootargs))
++			p = strstr(bootargs, "rfboard.id=");
++		if (p)
++			board[0] = p[strlen("rfboard.id=")];
++		of_node_put(chosen);
++	}
++
++	if (board[0]) {
++		dev_info(shub->dev, "Board-ID '%c' an den Hub\n", board[0]);
++		shub_send_msg(shub, 0xff, SHUB_CMD_SET_BOARD_ID, board, sizeof(board));
++		msleep(100);
++	} else {
++		dev_warn(shub->dev, "keine Board-ID gefunden, der Hub meldet dann keine Sensoren\n");
++	}
++
++	shub_send_msg(shub, 0xff, SHUB_CMD_GET_SENSOR_COUNT, NULL, 0);
++	msleep(100);
++
+ 	/*
+-	 * This command makes the sensor hub send an info event for
+-	 * each sensor, which we handle by registering the sensor.
++	 * This command makes the sensor hub send the info list for
++	 * all sensors, which we handle by registering each sensor.
+ 	 */
+ 	shub_send_msg(shub, 0xff, SHUB_CMD_GET_SENSOR_INFO, NULL, 0);
+ }
+ 
++static ssize_t befehl_store(struct device *dev, struct device_attribute *attr,
++			    const char *buf, size_t count)
++{
++	struct sprd_shub *shub = dev_get_drvdata(dev);
++	u8 bytes[2 + 128];
++	char *kopie, *rest, *tok;
++	int n = 0, ret;
++
++	kopie = kstrndup(buf, count, GFP_KERNEL);
++	if (!kopie)
++		return -ENOMEM;
++
++	rest = kopie;
++	while ((tok = strsep(&rest, " \t\n")) != NULL) {
++		if (!*tok)
++			continue;
++		if (n >= ARRAY_SIZE(bytes)) {
++			ret = -E2BIG;
++			goto out;
++		}
++		ret = kstrtou8(tok, 16, &bytes[n]);
++		if (ret)
++			goto out;
++		n++;
++	}
++
++	if (n < 2) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	ret = shub_send_msg(shub, bytes[0], bytes[1],
++			    n > 2 ? &bytes[2] : NULL, n - 2);
++out:
++	kfree(kopie);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(befehl);
++
+ static int shub_rpmsg_probe(struct rpmsg_device *rpdev)
+ {
+ 	struct rpmsg_channel_info chinfo = {
+@@ -621,6 +857,22 @@ static int shub_rpmsg_probe(struct rpmsg_device *rpdev)
+ 	if (!shub->ept)
+ 		return -ENOMEM;
+ 
++	if (device_property_present(shub->dev, "mount-matrix")) {
++		ret = iio_read_mount_matrix(shub->dev, &shub->mount_matrix);
++		if (ret) {
++			dev_warn(shub->dev, "mount-matrix unlesbar (%d), nehme Standard\n", ret);
++			shub->mount_matrix = shub_default_mount_matrix;
++		} else {
++			dev_info(shub->dev, "Einbaulage aus dem Geraetebaum\n");
++		}
++	} else {
++		shub->mount_matrix = shub_default_mount_matrix;
++	}
++
++	ret = device_create_file(&rpdev->dev, &dev_attr_befehl);
++	if (ret)
++		dev_warn(&rpdev->dev, "befehl-Datei nicht angelegt: %d\n", ret);
++
+ 	ret = shub_send_msg(shub, 0xff, SHUB_CMD_SET_TIMESYNC,
+ 			    &timesync, sizeof(timesync));
+ 	if (ret)
+@@ -647,10 +899,13 @@ static void shub_rpmsg_remove(struct rpmsg_device *rpdev)
+ 	struct sprd_shub_sensor *sensor;
+ 	int sensor_id;
+ 
++	device_remove_file(&rpdev->dev, &dev_attr_befehl);
++	cancel_delayed_work_sync(&shub->init_work);
+ 	rpmsg_destroy_ept(shub->ept);
+ 
+ 	idr_for_each_entry(&shub->sensors, sensor, sensor_id) {
+ 		cancel_work_sync(&sensor->reg_work);
++		cancel_delayed_work_sync(&sensor->off_work);
+ 		platform_device_unregister(sensor->pdev);
+ 		kfree(sensor);
+ 	}
+diff --git a/drivers/iio/magnetometer/sprd_shub_magn.c b/drivers/iio/magnetometer/sprd_shub_magn.c
+index 813dd9b..546c7ab 100644
+--- a/drivers/iio/magnetometer/sprd_shub_magn.c
++++ b/drivers/iio/magnetometer/sprd_shub_magn.c
+@@ -27,6 +27,7 @@ static const struct iio_chan_spec shub_magn_iio_channels[] = {
+ 			.storagebits = 32,
+ 			.endianness = IIO_CPU,
+ 		},
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+ 		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE) |
+ 					    BIT(IIO_CHAN_INFO_SAMP_FREQ),
+ 		.ext_info = shub_magn_ext_info,
+@@ -42,6 +43,7 @@ static const struct iio_chan_spec shub_magn_iio_channels[] = {
+ 			.storagebits = 32,
+ 			.endianness = IIO_CPU,
+ 		},
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+ 		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE) |
+ 					    BIT(IIO_CHAN_INFO_SAMP_FREQ),
+ 		.ext_info = shub_magn_ext_info,
+@@ -57,6 +59,7 @@ static const struct iio_chan_spec shub_magn_iio_channels[] = {
+ 			.storagebits = 32,
+ 			.endianness = IIO_CPU,
+ 		},
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+ 		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE) |
+ 					    BIT(IIO_CHAN_INFO_SAMP_FREQ),
+ 		.ext_info = shub_magn_ext_info,
+@@ -79,6 +82,9 @@ static int shub_magn_read_raw(struct iio_dev *iio_dev,
+ 			      int *val2, long mask)
+ {
+ 	switch (mask) {
++	case IIO_CHAN_INFO_RAW:
++		return sprd_shub_read_raw_axis(iio_dev, chan->scan_index, val);
++
+ 	case IIO_CHAN_INFO_SCALE:
+ 		*val = 1;
+ 		*val2 = SPRD_SHUB_FIXED_SCALE;
+diff --git a/include/linux/iio/common/sprd_shub.h b/include/linux/iio/common/sprd_shub.h
+index 8fc7a78..7fc42b7 100644
+--- a/include/linux/iio/common/sprd_shub.h
++++ b/include/linux/iio/common/sprd_shub.h
+@@ -32,6 +32,13 @@ int sprd_shub_read_avail(struct iio_dev *iio_dev,
+ 
+ #define SPRD_SHUB_FIXED_SCALE	256
+ 
++/*
++ * Read the latest value of one axis without the IIO buffer. Switches the
++ * sensor on if needed; it is switched off again after a few seconds
++ * without reads.
++ */
++int sprd_shub_read_raw_axis(struct iio_dev *iio_dev, int axis, int *val);
++
+ void sprd_shub_process_xyz(struct iio_dev *iio_dev, void *data, u64 timestamp);
+ void sprd_shub_process_single(struct iio_dev *iio_dev, void *data, u64 timestamp);
+ 
+-- 
+2.43.0
+

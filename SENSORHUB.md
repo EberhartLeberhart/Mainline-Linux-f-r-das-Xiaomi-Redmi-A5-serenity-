@@ -1,4 +1,4 @@
-# Sensorhub (PMSYS) – Stand 24.11.2026
+# Sensorhub (PMSYS) – Stand 28.11.2026
 
 Lage-, Beschleunigungs-, Licht- und Annäherungssensoren hängen beim UMS9230 nicht am normalen I2C des
 Hauptprozessors, sondern an einem eigenen kleinen Prozessor im Always-on-Bereich: dem **PMSYS** bzw.
@@ -10,6 +10,15 @@ stammen aus den Partitionen des eigenen Handys und bleiben privat. Hier stehen n
 eigene Messungen.
 
 ## Kurzfassung
+
+**Stand 28.11.: Die Sensoren laufen.** trusty prüft und startet den M4 über unseren eigenen Treiber, die
+Firmware meldet sich (Version 20260128) und nennt nach der **Board-ID** ihre drei Sensoren:
+Beschleunigung Bosch **BMA510**, Magnetfeld QST **QMC6308** und eine virtuelle Annäherung von Xiaomi.
+Beschleunigung und Kompass liefern Messwerte, `iio-sensor-proxy` erkennt die Lage richtig (`normal`,
+`left-up`, `bottom-up`, `right-up`) – damit kann jeder Desktop den Bildschirm drehen. Details:
+[Etappe 6](#etappe-6-die-sensoren-melden-sich-2811).
+
+Bis 27.11.:
 
 - Laden klappt: Startcode und Firmware liegen nachweislich richtig im Speicher, genau wie unter Android.
 - **Starten klappt nicht:** Das Startbit (AON `0x8c` Bit 0) lässt sich vom normalen Kernel nicht löschen.
@@ -207,7 +216,94 @@ Partition, 1 MB, mit vbmeta bei `0xc9000` und Fußzeile am Ende) → `VERIFY_ALL
 | Sensorhub-Treiber | **keine Antwort**: auch nach Neuladen von `sprd_shub` (fragt `GET_FWVERSION`, erst die Antwort löst die Sensorliste aus) keine Sensoren, Mailbox still |
 | danach | Handy hing sich später auf (Bericht noch nicht ausgewertet) |
 
-**Offen ❓:** Warum meldet sich der M4 nicht? Kandidaten: Startcode wurde bei uns **vor** `UNLOCK_DDR`
+**Geklärt am 28.11. (Etappe 6):** Der M4 lief, hat auch geantwortet – es fehlte die Board-ID.
+
+~~**Offen ❓:** Warum meldet sich der M4 nicht? Kandidaten: Startcode wurde bei uns **vor** `UNLOCK_DDR`
 geschrieben (Android: danach); SIPC-Kanäle von Linux beim Hochfahren angelegt, als der M4 noch im Reset war;
 Mailbox-Kanal. Nächster Schritt: Ottos Treiber erst nach `UNLOCK_DDR` laden, SIPC-Kopf vor/nach dem Start
-vergleichen, Absturzbericht auswerten.
+vergleichen, Absturzbericht auswerten.~~
+
+## Etappe 6: Die Sensoren melden sich (28.11.)
+
+### Reihenfolge wie Android
+
+`sprd_pmsys` lädt beim Start von selbst (Gerätebaum-Alias), also zu früh. Für den Test per
+`/etc/modprobe.d/` gesperrt (`blacklist sprd_pmsys`, `blacklist sprd_shub`) und von Hand geladen:
+
+1. trusty-Module (`trusty`, `trusty-irq`, `trusty-log`, `trusty-ipc`, `trusty-virtio`)
+2. `kbc.py ddr` (`UNLOCK_DDR`)
+3. `modprobe sprd_pmsys` – Startcode ins IRAM, `pm_sys` nach `0x88040000` (Inhalt geprüft: `AVB0`, `AVBf`)
+4. `kbc.py pruefen` (`VERIFY_ALL`) – trusty löst den Reset (`0x8c` → 0)
+5. `sprd_shub` und die Sensor-Module
+
+### Der M4 hat geantwortet – Beweis aus dem gemeinsamen Speicher
+
+Die Mailbox-Zähler blieben danach stehen, und `sprd_shub` schrieb nichts ins Protokoll. Der Kopf der
+SIPC-Ringe bei `0x88000000` zeigte aber: In Richtung M4 lagen 78 Bytes (drei Pakete `SET_TIMESYNC`,
+`GET_FWVERSION`, `GET_SENSOR_INFO`), **alle abgeholt**; in Gegenrichtung 16 Bytes, ebenfalls gelesen –
+die Antwort auf `GET_FWVERSION`. Ottos Treiber schickt `GET_SENSOR_INFO` erst nach dieser Antwort. Der
+M4 lief also und sprach das Protokoll; nur auf die Sensorliste kam nichts.
+
+Paketformat (Ottos `shub_msg_hdr`): 4 × `~` (`0x7e`), Sensor, Typ, Länge (BE16), Prüfsumme (BE16),
+Daten, Prüfsumme der Daten. Antwort: `7e7e7e7e ff cd 0004 0331 20 25 35 01` → Version **20260128**.
+
+### Was fehlte: die Board-ID
+
+| Quelle | Befund |
+|---|---|
+| Realme-C33-Treiber (Android, gleiche Familie) | Ablauf `BOOT` → `OPDOWNLOAD` → `NORMAL`; lädt Chipdateien `shub_fw_<chip>`. Im Redmi-Vendor gibt es diese Dateien **nicht**, der Sensordienst (`sensors.unisoc.so`) lädt auch keine – die Chiptreiber stecken in `pm_sys`. |
+| Versuche über eine Rohbefehl-Datei | `SET_HOST_STATUS` (`0xc5`), erneutes `SET_TIMESYNC`, erneutes `0x09`: keine Antwort |
+| Xiaomis `sensorhub.ko` (vendor_boot, privat, nur gelesen) | Liest beim Start `rfboard.id=` aus `/chosen/bootargs` (**ein** Zeichen) und schickt es nach der Version mit **Befehl `0xd5`** (2 Bytes: Zeichen + Null). Die Sensorliste holt er mit `0xcf` (Anzahl, 4 Bytes) und `0x09` (alle Einträge in **einem** Paket, je 76 Bytes). |
+
+Der Bootloader schreibt `rfboard.id=6` auch bei unserem Kernel in `/chosen/bootargs`. Von Hand
+geschickt (`ff d5 36 00`, dann `ff cf`, dann `ff 09`):
+
+| Antwort | Inhalt |
+|---|---|
+| `0xcf` | `03 00 00 00` – **3 Sensoren** |
+| `0x09`, 228 Bytes | `acc_bma510` (bosch), Handle 1 · `mag_qmc6308` (QST), Handle 2 · `Virtual_Prox` (xiaomi), Handle 8 |
+
+Der Hub bedient offenbar mehrere Hardware-Varianten mit einer Firmware und meldet ohne Board-ID keinen
+Sensor. Einen Gyro und einen echten Lichtsensor hat dieses Gerät nicht; die Annäherung ist virtuell
+(über den Touchscreen, vgl. `tp_proximity_switch` im Sensordienst).
+
+### Treiber (Patch 0067)
+
+[`kernel/patches/0067-…`](kernel/patches/) ergänzt Ottos `sprd_shub`:
+
+- Board-ID aus `rfboard.id=` an den Hub (`0xd5`), dann `0xcf` und `0x09`; alle Einträge der Liste werden
+  angelegt. Überschreiben mit `board_id=`.
+- `in_*_raw` für Beschleunigung und Kompass: Das erste Lesen schaltet den Sensor ein, `nachlauf_s`
+  Sekunden (Standard 3) nach dem letzten Lesen geht er wieder aus (gemessen: `ENABLE`, gut 3 s nach der
+  letzten Abfrage `DISABLE`). Damit nutzt `iio-sensor-proxy` seinen Abfrage-Treiber; einen IIO-Trigger
+  hat der Hub nicht.
+- Einbaulage aus `mount-matrix` am Knoten `/soc/pmsys@62010000/sipc/channel@4/rpmsg@0`, sonst Ottos
+  Standard. **Ottos Standard `-1,0,0; 0,-1,0; 0,0,1` ist für das Redmi richtig:** Der Hub liefert
+  Android-Achsen (hochkant y ≈ +g), `iio-sensor-proxy` wertet ein positives y als „kopfüber“. Mit der
+  Einheitsmatrix stand die Lage auf dem Kopf (ausprobiert), mit dem Standard stimmt sie.
+- Zur Fehlersuche: `protokoll=1` (alle Befehle ins dmesg) und die root-Datei `befehl` am
+  `shub_main`-Gerät (`echo "ff cf" > …/befehl`).
+
+### Messwerte
+
+| Sensor | Lage | Wert |
+|---|---|---|
+| BMA510 | flach, Display oben | z ≈ 9,36 m/s² |
+| BMA510 | hochkant | y ≈ +10 m/s² |
+| QMC6308 | beim Drehen | Werte ändern sich, Betrag aber zu groß (fester Versatz) |
+
+Beides ist **unkalibriert**: Android lädt Kalibrierdaten (`prodnv`: `productinfo/sensor_calibration_data`)
+in den Hub; das machen wir noch nicht. Für die Lage-Erkennung reicht es.
+
+`iio-sensor-proxy` 3.5 (Ubuntu 24.04, braucht `polkitd`), `monitor-sensor` beim Drehen:
+`normal` → `right-up` → `bottom-up` → `left-up` → `normal` ✅
+
+### Offen
+
+- Startablauf automatisch (trusty-Module → `UNLOCK_DDR` → `sprd_pmsys` → `VERIFY_ALL` → `sprd_shub`);
+  bisher von Hand.
+- Kalibrierdaten aus `prodnv` an den Hub (Befehle aus Xiaomis Treiber noch nicht ausgewertet).
+- Annäherung (`Virtual_Prox`): braucht vermutlich den Touch-Treiber ❓
+- Gelegentlich liefert die erste Einzelabfrage `EAGAIN`, wenn gleichzeitig ein anderer Leser den Sensor
+  einschaltet ❓
+- Ob die Mailbox-Zähler bei `641c0000` überhaupt zu diesem Kanal gehören ❓
