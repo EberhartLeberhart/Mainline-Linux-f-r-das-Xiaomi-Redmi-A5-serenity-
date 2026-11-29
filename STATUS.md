@@ -189,7 +189,7 @@ Weitere Unterschiede zu Xiaomi (nicht getestet, bisher nicht nötig): Xiaomi sch
 
 | Treiber | Status | Beleg / Notiz |
 |---|---|---|
-| Sensorhub (PMSYS, Cortex-M4) | ⚠️ | 28.11.: trusty prüft und startet den M4 (`VERIFY_ALL`), Firmware 20260128 antwortet, nach der Board-ID (`0xd5`) meldet sie **BMA510** (Beschleunigung) und **QMC6308** (Magnetfeld) mit Messwerten, dazu `Virtual_Prox`. `iio-sensor-proxy`: Lage-Erkennung ✅ (Patch 0067). Start noch von Hand, unkalibriert – [SENSORHUB.md](SENSORHUB.md) |
+| Sensorhub (PMSYS, Cortex-M4) | ⚠️ | 28.11.: trusty prüft und startet den M4 (`VERIFY_ALL`), Firmware 20260128 antwortet, nach der Board-ID (`0xd5`) meldet sie **BMA510** (Beschleunigung) und **QMC6308** (Magnetfeld) mit Messwerten, dazu `Virtual_Prox`. `iio-sensor-proxy`: Lage-Erkennung ✅ (Patch 0067). 29.11.: Start beim Hochfahren (`redmi-sensorhub.service`) ✅, Beschleunigung kalibriert (eigene Sechs-Lagen-Messung, Betrag 9,83 ± 0,004 m/s²; Patch 0068) ✅; Kompass unkalibriert – [SENSORHUB.md](SENSORHUB.md) |
 | gpio-sprd | ✅ | 02.10.: fest eingebaut, bindet beim Start |
 | gpio-eic-sprd | ✅ | 02.10.: fest eingebaut, 4 Geräte |
 | pinctrl-sprd(-ums9230) | ✅ | 02.10.: fest eingebaut, bindet beim Start |

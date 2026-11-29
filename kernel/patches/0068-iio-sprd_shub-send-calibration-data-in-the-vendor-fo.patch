@@ -1,0 +1,72 @@
+From 419c6baba50210d92cd7eaa4e675d9a48e40a5f2 Mon Sep 17 00:00:00 2001
+From: EberhartLeberhart <EberhartLeberhart@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 08:50:55 +0100
+Subject: [PATCH] iio: sprd_shub: send calibration data in the vendor format
+
+The hub firmware of the Redmi A5 takes SET_CALIB_DATA (0xc2) as 30
+bytes addressed to the sensor handle itself (not 100 + handle), as the
+vendor kernel does. For the accelerometer it subtracts the first three
+little-endian s32 values, in 1/10000 m/s^2, from x, y and z.
+
+Send that format, and keep the fractional part when writing
+in_accel_*_calibbias, so the value written matches the value read back
+(both in m/s^2).
+
+Measured with a six-position test: offsets x=0.028 y=0.098 z=-0.469
+m/s^2; afterwards +9.83/-9.83 m/s^2 face up/down, |g| 9.824..9.832.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01723k6Vvs7tZtpqfwBFvkQe
+---
+ drivers/iio/accel/sprd_shub_accel.c      |  4 +++-
+ drivers/iio/common/sprd_shub/sprd_shub.c | 12 ++++++++++--
+ 2 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/iio/accel/sprd_shub_accel.c b/drivers/iio/accel/sprd_shub_accel.c
+index 3b4a5ca..e94bc06 100644
+--- a/drivers/iio/accel/sprd_shub_accel.c
++++ b/drivers/iio/accel/sprd_shub_accel.c
+@@ -116,7 +116,9 @@ static int shub_accel_write_raw(struct iio_dev *iio_dev,
+ {
+ 	switch (mask) {
+ 	case IIO_CHAN_INFO_CALIBBIAS:
+-		return sprd_shub_calib_write(iio_dev, chan->scan_index, val);
++		/* in 1/10000 m/s^2, like the value read back */
++		return sprd_shub_calib_write(iio_dev, chan->scan_index,
++					     val * 10000 + val2 / 100);
+ 
+ 	case IIO_CHAN_INFO_SAMP_FREQ:
+ 		return sprd_shub_write_freq(iio_dev, val, val2);
+diff --git a/drivers/iio/common/sprd_shub/sprd_shub.c b/drivers/iio/common/sprd_shub/sprd_shub.c
+index 6c1b945..2a71029 100644
+--- a/drivers/iio/common/sprd_shub/sprd_shub.c
++++ b/drivers/iio/common/sprd_shub/sprd_shub.c
+@@ -126,6 +126,7 @@ enum {
+ 	SHUB_CMD_GET_CALIB_DATA = 0xc6,
+ 	SHUB_CMD_GET_FWVERSION = 0xcd,
+ 	SHUB_CMD_GET_SENSOR_COUNT = 0xcf,
++	SHUB_CALIB_DATA_LEN = 30,	/* SET_CALIB_DATA payload of this firmware */
+ 	SHUB_CMD_SET_BOARD_ID = 0xd5,
+ };
+ 
+@@ -629,8 +630,15 @@ int sprd_shub_calib_write(struct iio_dev *iio_dev, int idx, int val)
+ 
+ 	priv->calib_data[idx] = val;
+ 
+-	return shub_send_msg(shub, 100 + sensor->id, SHUB_CMD_SET_CALIB_DATA,
+-			     priv->calib_data, sizeof(priv->calib_data));
++	/*
++	 * The vendor kernel sends 30 bytes to the sensor itself (handle,
++	 * not 100 + handle). For the accelerometer the hub subtracts the
++	 * first three little-endian s32 values, in 1/10000 m/s^2, from
++	 * x, y and z (measured on the Redmi A5, 29.11.2026).
++	 */
++	BUILD_BUG_ON(sizeof(priv->calib_data) < SHUB_CALIB_DATA_LEN);
++	return shub_send_msg(shub, sensor->id, SHUB_CMD_SET_CALIB_DATA,
++			     priv->calib_data, SHUB_CALIB_DATA_LEN);
+ }
+ EXPORT_SYMBOL_GPL(sprd_shub_calib_write);
+ 
+-- 
+2.43.0
+
