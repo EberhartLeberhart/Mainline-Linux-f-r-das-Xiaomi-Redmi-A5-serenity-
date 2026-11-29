@@ -41,6 +41,8 @@ unter `/usr/local/sbin/`, die Dienste unter `/etc/systemd/system/`, die Einstell
 | `redmi-taste.sh` + `.service` | Einschalttaste: kurz = Licht, mindestens 3 s halten = Herunterfahren |
 | `redmi-usb.sh` + `.service` | USB-Rolle automatisch wählen: PC → Gerät (USB-Netz), Hub mit Netzteil → Host. **Ab Patch 0047 überflüssig** (der Kernel schaltet die Rolle selbst) → Dienst abschalten |
 | `redmi-wlan.sh` + `.service` + `wlan.conf` | WLAN mit Schalter: beim Start an/aus nach `/etc/redmi/wlan.conf`, `redmi-wlan.sh an\|aus\|status`; Zugangsdaten in `/etc/redmi/wpa-wlan0.conf` (nie ins Repo) |
+| `redmi-sensorhub.sh` + `.service` + `sensorhub.conf` + `redmi-sensorhub-modprobe.conf` | Sensorhub (Beschleunigung, Kompass) beim Start in Androids Reihenfolge: trusty-Module → `UNLOCK_DDR` → `sprd_pmsys` → `VERIFY_ALL` → `sprd_shub`, jeder Schritt geprüft. Schalter `/etc/redmi/sensorhub.conf`, `redmi-sensorhub.sh an\|aus\|status`. Die Lade-Sperre kommt nach `/etc/modprobe.d/redmi-sensorhub.conf`, `kbc.py` nach `/usr/local/lib/redmi/`. Bleibt das Handy beim Start hängen, wird der nächste Start übersprungen, bis `an` ihn freigibt |
+| `kbc.py` | trusty-Dienst `kernelbootcp` (Sensorhub-Freigabe): `ddr`, `pruefen`, `zustand`, `laeuft`; nur das Sensorhub-Bit, nie das Modem |
 | `30-wlan0.network` | WLAN holt per DHCP eine Adresse (Metrik 600, USB-Netz bleibt bevorzugt) |
 | `redmi-usb-gadget.sh` + `.service` | USB-Gerät: Netz (NCM) + serielle Konsole (ACM), meldet jeden Schritt im Kernel-Log (05.11. ins Repo, läuft seit 27.09.) |
 | `10-usb0.network` | USB-Netz: Handy 192.168.7.2, PC 192.168.7.1 als Gateway (systemd-networkd, `/etc/systemd/network/`) |

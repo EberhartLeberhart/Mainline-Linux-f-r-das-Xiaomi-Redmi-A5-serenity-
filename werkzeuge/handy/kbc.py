@@ -6,6 +6,8 @@
 #   ddr        - UNLOCK_DDR (2) mit leerer Tabelle, Ladeart = 1 (nur Sensorhub)
 #   pruefen    - VERIFY_ALL (0): pmsys-Eintrag mit Adresse, Laenge, AVB-Fusszeile, Name
 #   zustand    - nur lesen: Startbit des M4 (AON 0x8c) und Anfang von pm_sys im Speicher
+#   laeuft     - nur lesen: Rueckgabe 0, wenn der M4 laeuft (Startbit geloest), sonst 1
+# Rueckgabewert: 0 = Antwort passt, 2 = unerwartete Antwort (fuer redmi-sensorhub.sh).
 # Das Modem wird nie angefasst: Ladeart-Bit 1 (Modem) wird nie gesetzt.
 import fcntl, os, struct, sys
 
@@ -48,10 +50,12 @@ def senden(cmd, tabelle):
     finally:
         os.close(fd)
     print('Antwort: %d Bytes: %s' % (len(antwort), antwort.hex()))
-    if len(antwort) >= 4:
-        r = struct.unpack_from('<I', antwort, 0)[0]
-        print('  Kopf %#x (%s), Rest: %s' % (r, 'passt' if r == cmd | 1 else 'unerwartet',
-              [hex(v) for v in struct.unpack_from('<%di' % ((len(antwort) - 4) // 4), antwort, 4)]))
+    if len(antwort) < 4:
+        return False
+    r = struct.unpack_from('<I', antwort, 0)[0]
+    print('  Kopf %#x (%s), Rest: %s' % (r, 'passt' if r == cmd | 1 else 'unerwartet',
+          [hex(v) for v in struct.unpack_from('<%di' % ((len(antwort) - 4) // 4), antwort, 4)]))
+    return r == cmd | 1
 
 # pmsys-Eintrag wie Androids modem_control (modem_sp_info.xml: pmsys base 0x88040000 size 0x200000)
 PMSYS_EINTRAG = 0x150
@@ -93,6 +97,17 @@ def zustand():
     finally:
         os.close(fd)
 
+def m4_laeuft():
+    import mmap
+    fd = os.open('/dev/mem', os.O_RDONLY | os.O_SYNC)
+    try:
+        aon = mmap.mmap(fd, 0x1000, mmap.MAP_SHARED, mmap.PROT_READ, offset=0x64000000)
+        v = struct.unpack_from('<I', aon, 0x8c)[0]
+        aon.close()
+    finally:
+        os.close(fd)
+    return not v & 1
+
 def fusszeile():
     with open(PARTITION, 'rb') as f:
         f.seek(0, 2)
@@ -108,12 +123,14 @@ befehl = sys.argv[1] if len(sys.argv) > 1 else ''
 if befehl == 'verbinden':
     verbinden()
 elif befehl == 'ddr':
-    senden(CMD_UNLOCK_DDR, tabelle_leer())
+    sys.exit(0 if senden(CMD_UNLOCK_DDR, tabelle_leer()) else 2)
 elif befehl == 'pruefen':
-    senden(CMD_VERIFY_ALL, tabelle_pmsys())
+    sys.exit(0 if senden(CMD_VERIFY_ALL, tabelle_pmsys()) else 2)
+elif befehl == 'laeuft':
+    sys.exit(0 if m4_laeuft() else 1)
 elif befehl == 'zustand':
     zustand()
 elif befehl == 'fusszeile':
     fusszeile()
 else:
-    sys.exit('Aufruf: kbc.py verbinden|fusszeile|ddr|pruefen|zustand')
+    sys.exit('Aufruf: kbc.py verbinden|fusszeile|ddr|pruefen|zustand|laeuft')
