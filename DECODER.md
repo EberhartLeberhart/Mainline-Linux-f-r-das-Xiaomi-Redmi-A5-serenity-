@@ -1,4 +1,4 @@
-# Video-Decoder (VSP) – Stand 23.11.2026
+# Video-Decoder (VSP) – Stand 29.11.2026
 
 Der UMS9230 hat einen eigenen Video-Block („VSP“, Video Signal Processor) für H.264, HEVC und weitere
 Formate. Unter Linux gibt es dafür bisher keinen Treiber: Firefox dekodiert jedes Video mit der CPU,
@@ -302,6 +302,84 @@ Bereich verschieben (innerhalb/außerhalb des DMC-MPU-Fensters `0x80002000`–`0
 **Nächster Schritt:** Registervergleich mit dem Tester (regmap-Abzüge unter Android während ein Video
 läuft, dieselben Blöcke bei uns) – Anfrage gestellt.
 
+## 28./29.11.: Die drei Ursachen des Hängers (Handy 2, Kernel `7.1.0-rc1-g3815c63dc8c1`)
+
+**Ergebnis:** Der VSP ist nicht gesperrt und nicht defekt. Lesen über die IOMMU, die Startcode-Suche der
+Bitstrom-Einheit (BSM) und mehrere Suchen hintereinander funktionieren. Dass die Android-Bibliothek
+nie ein Bild lieferte, hat drei Ursachen – zwei bewiesen und behoben bzw. umgangen, die dritte bewiesen,
+die Abhilfe im Testprogramm ist geschrieben, aber noch nicht gebaut.
+
+Gefunden mit `werkzeuge/handy/vsp_forscher.py` (steuert die BSM direkt über das `mmap` der Register) und
+Messschaltern im Treiber (`kernel/vsp/redmi_vsp_drv.c`, siehe unten). Die Ebenen unter Linux wurden
+vorher ausgeschlossen: kein Hypervisor (`hypervsior_a` leer, Linux startet in EL2), trustys
+VSP-Anwendung `com.android.trusty.vsp` wird von keiner Bibliothek benutzt, die teecfg-Firewall deckt nur
+Modem, Kamera und faceid ab (beide Speicherbereiche sind bei uns reserviert), `mmdvfs` ist nur Kamera.
+
+### Was die Bibliothek beim Start der Suche schreibt (Mitschnitt und Zerlegung, Interoperabilität)
+
+`H264Dec_cfg_bsm`: warten, bis BSM+0x18 Bit 27 frei ist; GLB+0x80 = Pufferadresse >> 4; BSM+0x08 = 6;
+BSM+0x04 = `0xC0000000` | untere 4 Adressbits; BSM+0x00 = (Ende − Versatz) | `0x80000000`; dann
+BSM+0x1c Bit 2 („gefunden“) abfragen, höchstens 262143-mal. Davor GLB+0x10 = `0xd0`, +0x28 = 0,
++0x20 = 4. Die Bibliothek sucht **zweimal**: in `H264Dec_get_startcode_len` den Anfang der NAL-Einheit,
+in `H264Dec_get_nalu_info` ihr Ende. **Bit 30** in BSM+0x00/+0x04 ist Pflicht (ohne kein Fund,
+`vsp_forscher.py bits`); GLB+0x1134 Bit 23 und der Befehl BSM+0x08 = 6 haben keine Wirkung.
+
+### Ursache 1: Lesen hinter das Ende des IOMMU-Fensters – behoben
+
+Das Fenster der VSP-IOMMU ist `0x20000000`–`0x2fffffff` (FIRST_VPN `0x20000`, VPN_RANGE `0xffff`). Linux
+vergibt IOVAs von oben nach unten, die Puffer liegen also direkt unter `0x30000000`. Die BSM liest bis zur
+eingestellten Länge voraus; jenseits des Fensters meldet die IOMMU einen Fehler (+0xac = 1,
++0x54 = `0x30000` = Seite `0x30000000`) und die AXI-Anfrage bleibt für immer offen (AXI_STS `0x55`).
+Beweis (`vsp_forscher.py ueberlauf`, frisch gestartet, weil +0xac/+0x54 bis zum Neustart stehen bleiben):
+Puffer bei `0x2fff0000` ohne Startcode → Fehler nach 0,3 ms; mit Schutzzone → kein Fehler. Innerhalb des
+Fensters fängt die Ersatzseite (DEFAULT_PPN_RD/WR `0x87801`) Fehlzugriffe ab.
+**Abhilfe:** Der Treiber belegt beim Laden die obersten 32 MiB des Fensters mit einer einzigen Nullseite
+(`schutz_mib=32`). Später sauber: `.get_resv_regions` in `sprd-iommu` und `iommu-addresses` im DT.
+
+### Ursache 2: Endmarke im CPU-Cache – umgangen
+
+Das Testprogramm gibt die NAL-Einheiten einzeln. Die Bibliothek schreibt in `get_startcode_len` selbst
+eine Endmarke `00 00 00 01` hinter die Einheit – per CPU, nachdem der Puffer abgeglichen wurde. Der
+system-Heap ist gecacht, die vier Bytes liegen im Cache, der VSP sieht sie nicht und sucht ins Leere.
+Unter Android sind diese Puffer vermutlich ungecacht. Beweis (`vsp_forscher.py satzende`): nur SPS im
+Puffer, Endmarke ohne Abgleich → 2. Suche erfolglos; mit Abgleich oder vor dem Abbilden geschrieben →
+gefunden. **Abhilfe:** `vsp_h264test` schreibt die Endmarke vor dem Abgleich selbst (Standard,
+`VSP_NACHLAUF=0` schaltet ab); im Lauf sichtbar mit `strom_zeigen=1`.
+
+### Ursache 3: Feld @196 der Eingabe („Ende“) – Abhilfe geschrieben, noch nicht gebaut
+
+Die Länge in BSM+0x00 ist (Ende − Versatz) | `0x80000000`; „Ende“ kommt aus Byte 196 der Eingabestruktur
+(`H264DecDecode` legt es nach Zustand +0x16a78). Unser Testprogramm ließ es 0: 1. Suche Länge
+`0x80000000`, 2. Suche `0xfffffffc` – die BSM sucht ohne Grenze (Schnellmitschnitt `schnell=1`: Zeiger
+läuft mit ~330 MB/s über Datei und Endmarke hinweg). Beweis (`gegenprobe2=1`, C-Probe im Tempo der
+Bibliothek): Längen wie die Bibliothek → läuft weiter; Ende = NAL + 4 → steht an der Endmarke; Ende =
+2 MiB → steht am Pufferende, auch ohne Endmarke. **Abhilfe:** `vsp_h264test.c` setzt das Feld
+(`VSP_ENDE=nal` Standard, `puffer`, `0`). Bauen braucht das Android-NDK (siehe `kernel/vsp/README.md`).
+
+### Widerlegt am 29.11. (je ein Versuch)
+
+| Verdacht | Ergebnis |
+|---|---|
+| Cache allgemein | Puffer der Bibliothek ist für den VSP lesbar und richtig: Gegenprobe des Treibers (`gegenprobe=1`) findet im laufenden Betrieb den Startcode nach 1 µs |
+| Interrupt-Bit muss quittiert werden | RAW lesen, STS lesen, INT_CLR: keine Wirkung auf die 2. Suche |
+| Tempo der Bibliothek | Pausen 0–2000 µs nach dem Fund bzw. vor der 2. Suche: keine Wirkung |
+| Ohne IOMMU | Puffer über 4 GiB sind ohne IOMMU nicht erreichbar – die IOMMU ist Pflicht |
+
+### Messschalter im Treiber (alle Modulparameter, standardmäßig aus)
+
+| Schalter | Was |
+|---|---|
+| `mitschnitt=1` | IOMMU, GLB `0x1000`–`0x11ff` und BSM alle ~0,1 ms; Änderungen und ioctls nach dmesg, dazu bei RESET alle Puffer mit den ersten 16 Bytes |
+| `schnell=1` | ab dem 2. RESET (`sm_reset_nr`) 100 ms ohne Pause sechs Register; die ersten `sm_anzahl` (250) Änderungen mit ns |
+| `gegenprobe=1` / `gegenprobe2=1` | bei RESET selbst eine bzw. zwei Suchen im Strompuffer der Bibliothek |
+| `strom_zeigen=1` | bei RESET die ersten 48 Bytes des Strompuffers |
+| `cache_abgleich` (an) | Puffer vor RESET zum Gerät, nach RELEASE/DISABLE zur CPU abgleichen |
+| `schutz_mib` (32) | Schutzzone am Fensterende, 0 = aus |
+
+**Nächster Schritt:** `vsp_h264test.c` mit dem NDK bauen und die Bibliothek mit Feld 196 laufen lassen –
+erwartet wird das erste vom Hardware-Decoder dekodierte Bild unter Linux. Danach mit `mitschnitt`/`schnell`
+einen vollständigen Bilddurchlauf aufzeichnen (Grundlage für den eigenen V4L2-Treiber).
+
 ## Android-Seite (eigene `super`-Partition, privat)
 
 - `vendor/lib64/libomx_avcdec_hw_sprd.so` (H.264), `libomx_hevcdec_hw_sprd.so` (HEVC), dazu Codec2-Fassungen
@@ -338,8 +416,8 @@ daraus später einen eigenen, offenen V4L2-Treiber bauen.
 | 1. Den Chip fragen | ✅ | Stromdomäne, Takte, Registerzugriff (22.11., siehe oben) |
 | 2. IOMMU | ✅ | Bauart VAU, mainline `sprd-iommu` übernimmt sie; Stromdomäne `ap_vsp` (Patches 0060–0062), IOMMU-Knoten (0063), 22.11. |
 | 3. Treiber | ✅ | 3a Knoten (Patch 0064), Strom über Runtime-PM, Takte, IOMMU-Abbildung; 3b Reset (Patch 0065, bewiesen), Interrupt; 3c `/dev/sprd_vsp` mit Unisocs Schnittstelle, Puffer per dma-buf (Patch 0066) – alles 23.11. |
-| 4. Bibliothek laden | 🟡 | Chroot läuft, Software-Bibliothek 10/10 bitgenau; Hardware: Lesezugriff des VSP auf den Speicher bleibt unbeantwortet (siehe Etappe 4 oben), 23.11. |
-| 5. Mitschreiben | ❌ | Registerstand bei jedem `VSP_COMPLETE` festhalten → Ablauf je Bild verstehen |
+| 4. Bibliothek laden | 🟡 | Chroot läuft, Software-Bibliothek 10/10 bitgenau; Hardware: drei Ursachen des Hängers gefunden (29.11., siehe oben) – zwei behoben/umgangen, Abhilfe für die dritte (Feld 196) noch zu bauen |
+| 5. Mitschreiben | 🟡 | Mitschnitt und Schnellmitschnitt im Treiber (29.11.); vollständiger Bilddurchlauf steht aus |
 | 6. Eigener Treiber | ❌ | V4L2-stateless-Treiber, erst H.264; Anbindung an GStreamer/FFmpeg ❓ |
 
 **Nicht vergessen:** Kein Treiber auf instabilem Fundament – die Abstürze der Taktsteuerung sind seit
