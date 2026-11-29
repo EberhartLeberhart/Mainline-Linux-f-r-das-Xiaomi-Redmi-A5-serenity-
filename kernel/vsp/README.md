@@ -57,6 +57,35 @@ alles auf (Takte, Reservierung, abgebildete Puffer) – auch wenn das Programm a
 **Offen ❓:** Wer die Register abbildet, kann auch die IOMMU-Register am Anfang des Fensters ändern (bei Unisoc
 genauso). Deshalb nur für root; später sauberer lösen.
 
+## Etappe 4: Schutzzone, Cache-Abgleich, Messschalter (29.11.)
+
+Beim Laden belegt der Treiber die obersten `schutz_mib` (32) MiB des IOMMU-Fensters mit einer Nullseite: Die
+Bitstrom-Einheit liest voraus, und ein Zugriff hinter `0x30000000` hängt den Bus auf. Vor `VSP_RESET` gleicht er
+alle Puffer zum Gerät ab, nach `VSP_RELEASE`/`VSP_DISABLE` zurück zur CPU (`cache_abgleich`). Messschalter und
+die Ursachen des Hängers: [DECODER.md](../../DECODER.md), Abschnitt 28./29.11.
+
+```
+insmod /root/redmi_vsp_drv.ko selbsttest=0 mitschnitt=1     # oder schnell=1, gegenprobe2=1, strom_zeigen=1
+```
+
+Gebaut wird das Modul gegen den Kernelbaum des Handys; die Versionskennung muss passen (`uname -r` auf dem
+Handy, z. B. `7.1.0-rc1-g3815c63dc8c1`), sonst meldet `insmod` „Invalid module format“.
+
+## Testprogramm `vsp_h264test` (Android-Chroot)
+
+`vsp_h264test.c` lässt Unisocs H.264-Bibliothek in der Chroot `/srv/vsp-android` ein Video dekodieren (Strukturen
+sind unsere Beschreibung der Schnittstelle, siehe Kopf der Datei). Es läuft gegen bionic, braucht also das
+Android-NDK:
+
+```
+~/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang \
+    -O2 -Wall -rdynamic -o vsp_h264test vsp_h264test.c -ldl
+scp vsp_h264test root@192.168.7.2:/srv/vsp-android/test/
+```
+
+Schalter: `VSP_HEAP=/dev/dma_heap/<name>`, `VSP_NACHLAUF=0` (keine eigene Endmarke), `VSP_ENDE=nal|puffer|0`
+(Eingabefeld 196). Die Bibliothek selbst und die Chroot bleiben privat.
+
 ## Hinweis
 
 Das Registerfenster beginnt mit den IOMMU-Registern, die `sprd-iommu` schon belegt. Der Treiber bildet es deshalb
