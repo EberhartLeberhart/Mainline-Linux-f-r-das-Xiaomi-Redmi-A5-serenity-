@@ -144,11 +144,19 @@ kalibrieren)
     zurueck() { [ -n "$nl_alt" ] && echo $nl_alt > $NL; k=$(kal_wert); [ -n "$k" ] && kal_setzen "$k"; }
     sleep 1
     w=""
-    for lage in "1 flach, Bildschirm OBEN" "2 flach, Bildschirm AUF DEM TISCH" "3 aufrecht auf der UNTERKANTE" \
-                "4 kopfueber auf der OBERKANTE" "5 auf der LINKEN Laengskante" "6 auf der RECHTEN Laengskante"; do
-        printf '%s - dann Enter ' "$lage"; read x
-        v=$(messen) || { echo "FEHLER: keine Messwerte vom Sensor - abgebrochen, nichts gespeichert"; zurueck; exit 1; }
-        echo "   x y z = $v"; w="$w $v"
+    # Lage, erwartete Achse (Feld 1-3 = x y z) und Vorzeichen
+    for lage in "1 flach, Bildschirm OBEN:3:+" "2 flach, Bildschirm AUF DEM TISCH:3:-" "3 aufrecht auf der UNTERKANTE:2:+" \
+                "4 kopfueber auf der OBERKANTE:2:-" "5 auf der LINKEN Laengskante:1:+" "6 auf der RECHTEN Laengskante:1:-"; do
+        text=${lage%%:*}; achse=${lage#*:}; vz=${achse#*:}; achse=${achse%%:*}
+        while :; do
+            printf '%s - dann Enter ' "$text"; read x
+            v=$(messen) || { echo "FEHLER: keine Messwerte vom Sensor - abgebrochen, nichts gespeichert"; zurueck; exit 1; }
+            echo "   x y z = $v"
+            # die erwartete Achse muss etwa +-9.8 zeigen (Versatz bis ~0.6 erlaubt), sonst diese Lage wiederholen
+            echo "$v" | awk -v a=$achse -v s=$vz '{ g = $a; if (s == "-") g = -g; exit !(g > 9.0 && g < 10.6) }' && break
+            echo "   Lage nicht richtig (Achse $(echo xyz | cut -c$achse) = $(echo $v | cut -d' ' -f$achse), soll etwa ${vz}9.8) - bitte noch einmal, ruhig und senkrecht"
+        done
+        w="$w $v"
     done
     erg=$(echo $w | awk '{ xo = ($13 + $16) / 2; yo = ($8 + $11) / 2; zo = ($3 + $6) / 2
         xg = ($13 - $16) / 2; if (xg < 0) xg = -xg; yg = ($8 - $11) / 2; zg = ($3 - $6) / 2
