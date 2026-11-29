@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+# vsp_forscher.py - Lesetest fuer den Video-Decoder (VSP) des Redmi A5, ohne Video und ohne Android-Bibliothek
+#
+# Frage: Bekommt die Bitstrom-Einheit (BSM) des VSP ueberhaupt irgendwo eine Antwort vom Speicher?
+# Unter Android dekodiert derselbe VSP; bei uns bleibt jede Leseanfrage offen (AXI_STS 0x55, DECODER.md).
+#
+# Ablauf je Versuch: VSP holen und einschalten, zuruecksetzen, IOMMU an (IOVA aus VSP_GET_IOVA) oder aus
+# (physische Adresse), BSM mit "lies ab Adresse X" starten, 200 ms beobachten, Bus anhalten, zuruecksetzen.
+# Geschrieben werden nur Register des VSP selbst (ueber mmap von /dev/sprd_vsp, Treiber kernel/vsp).
+#
+#   vsp_forscher.py karte        nur lesen: bekannte Register im Ruhezustand
+#   vsp_forscher.py lesetest     Lesetest ueber IOMMU und mit physischen Adressen aus vielen Speicherbereichen
+#   vsp_forscher.py ueberlauf    Kleiner Puffer ohne Startcode: liest der Decoder ueber das Pufferende hinaus,
+#                                und kommt dann der IOMMU-Fehler (+0xac) mit Haenger?
+#   vsp_forscher.py bits         Startcode-Suche mit allen Kombinationen von GLB+0x134 Bit 23,
+#                                BSM+0x08-Befehl und BSM-Bit 30
+#   vsp_forscher.py zweimal      zwei Startcode-Suchen hintereinander ohne RESET, wie die Bibliothek
+#                                (mit test.h264), mit verschiedenen Zwischenschritten
+#   vsp_forscher.py satzende     nur ein NAL im Puffer, Endmarke 00 00 00 01 wie die Bibliothek
+#                                per CPU nach dem Abbilden - mit und ohne Cache-Abgleich
+#   vsp_forscher.py abstand      Gegenprobe: Testpuffer weit weg vom Fensterende (Fuellpuffer davor)
+#   vsp_forscher.py wie_bib      Einstellung wie die Android-Bibliothek (Mitschnitt 29.11.), drei Varianten:
+#                                IOMMU an / IOMMU aus (physisch) / IOMMU an mit Bypass ausserhalb des Fensters;
+#                                beobachtet dabei auch die IOMMU-Statusregister (+0x40..+0xb0)
+#
+# Registerbedeutung aus DECODER.md (Ablauf der Android-Bibliothek, aus dem Maschinencode nachvollzogen).
+import ctypes, mmap, os, struct, sys, time
+
+GERAET = '/dev/sprd_vsp'
+MAP_GROESSE = 0x14000
+GLB, BSM = 0x1000, 0x8000
+MMU_CFG = 0x04
+
+# ioctl-Nummern wie Unisocs sprd_vsp.h (Magie 'm')
+VSP_ENABLE, VSP_DISABLE, VSP_ACQUAIRE, VSP_RELEASE, VSP_RESET = 0x6d03, 0x6d04, 0x6d05, 0x6d06, 0x6d08
+VSP_GET_IOVA, VSP_FREE_IOVA = 0xC0206D0B, 0x40206D0C      # struct vsp_iommu_map_data (32 Bytes)
+DMA_HEAP_ALLOC = 0xC0184800                             # struct dma_heap_allocation_data (24 Bytes)
+SEITE = 4096
+MUSTER = bytes.fromhex('00000001674200') + bytes(SEITE - 7)   # Startcode + Anfang einer SPS
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.ioctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p]
+
+
+def ioctl(fd, nr, arg=None):
+    r = libc.ioctl(fd, nr, arg)
+    if r < 0:
+        e = ctypes.get_errno()
+        raise OSError(e, '%s (ioctl %#x)' % (os.strerror(e), nr))
+    return r
+
+
+class Register:
+    """32-Bit-Zugriffe auf die abgebildeten VSP-Register (keine Byte-Zugriffe auf Geraetespeicher)."""
+    def __init__(self, fd):
+        self.mm = mmap.mmap(fd, MAP_GROESSE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        self.basis = ctypes.addressof(ctypes.c_char.from_buffer(self.mm))
+
+    def r(self, off):
+        return ctypes.c_uint32.from_address(self.basis + off).value
+
+    def w(self, off, v):
+        ctypes.c_uint32.from_address(self.basis + off).value = v & 0xffffffff
+
+
+def zustand(reg):
+    return 'AXI %#06x  RAW %#06x  BSM18 %#010x  BSM1c %#06x' % (
+        reg.r(GLB + 0x1c), reg.r(GLB + 0x0c), reg.r(BSM + 0x18), reg.r(BSM + 0x1c))
+
+
+def karte(reg):
+    for name, anfang, ende in (('IOMMU', 0x0, 0x100), ('GLB', GLB, GLB + 0x200), ('BSM', BSM, BSM + 0x40)):
+        print('--- %s (+%#x)' % (name, anfang))
+        for off in range(anfang, ende, 16):
+            werte = [reg.r(off + i) for i in range(0, 16, 4)]
+            if any(werte):
+                print('  +%#06x: %s' % (off, ' '.join('%08x' % v for v in werte)))
+
+
+def bus_frei(reg, fd):
+    """Bus anhalten wie die Bibliothek; klappt das nicht, VSP zuruecksetzen. Rueckgabe: wie es frei wurde."""
+    reg.w(GLB + 0x18, 3)
+    for _ in range(50):
+        if reg.r(GLB + 0x1c) == 0:
+            return 'frei'
+        time.sleep(0.001)
+    reg.w(GLB + 0x18, 4)
+    ioctl(fd, VSP_RESET)
+    time.sleep(0.002)
+    return 'erst nach Reset frei' if reg.r(GLB + 0x1c) == 0 else 'BLEIBT BELEGT'
+
+
+def ein_versuch(reg, fd, adresse, iommu, name):
+    ioctl(fd, VSP_RESET)
+    cfg = reg.r(MMU_CFG)
+    reg.w(MMU_CFG, cfg | 1 if iommu else cfg & ~1)
+    reg.w(GLB + 0x10, 0xd0)               # Grundeinstellung
+    reg.w(GLB + 0x20, 0x4)                # Betriebsart H.264
+    reg.w(GLB + 0x80, adresse >> 4)       # Stromadresse in 16-Byte-Schritten
+    reg.w(BSM + 0x08, 6)                  # BSM leeren/vorbereiten
+    reg.w(BSM + 0x04, 0x80000000)         # ab Byte 0
+    reg.w(BSM + 0x00, SEITE | 0x80000000)  # Laenge + Start
+    gefunden, t0 = False, time.monotonic()
+    while time.monotonic() - t0 < 0.2:
+        if reg.r(BSM + 0x1c) & 4:
+            gefunden = True
+            break
+        time.sleep(0.001)
+    dauer = (time.monotonic() - t0) * 1000
+    vorher = zustand(reg)
+    frei = bus_frei(reg, fd)
+    reg.w(MMU_CFG, cfg)
+    print('  %-26s %#012x  %-10s %s  -> %s' % (
+        name, adresse, ('STARTCODE %.0f ms' % dauer) if gefunden else 'keine Antw.', vorher, frei))
+    return gefunden
+
+
+def iommu_status(reg):
+    return {off: reg.r(off) for off in range(0x40, 0xb0, 4)}
+
+
+def iommu_diff(a, b):
+    d = ['+%#04x %x->%x' % (o, a[o], b[o]) for o in sorted(a) if a[o] != b[o]]
+    return ', '.join(d) if d else 'keine'
+
+
+def wie_bib_versuch(reg, fd, adresse, art, name, puffer):
+    """Einstellung wie im Mitschnitt der Bibliothek, dann 200 ms beobachten."""
+    ioctl(fd, VSP_RESET)
+    cfg_alt = reg.r(MMU_CFG)
+    cfg = cfg_alt | 1
+    if art == 'aus':
+        cfg &= ~1
+    elif art == 'bypass':
+        cfg |= 0x10
+    reg.w(MMU_CFG, cfg)
+    vorher = iommu_status(reg)
+    reg.w(GLB + 0x10, 0xd0)
+    reg.w(GLB + 0x20, 0x4)
+    reg.w(GLB + 0x134, reg.r(GLB + 0x134) | 0x00800000)   # Bit 23 wie die Bibliothek
+    reg.w(GLB + 0x80, adresse >> 4)
+    reg.w(BSM + 0x08, 6)
+    reg.w(BSM + 0x04, 0xC0000000)                          # Bit 31+30, ab Byte 0
+    reg.w(BSM + 0x00, 0xC0FFFFFC)                          # Bit 31+30, Laenge wie die Bibliothek
+    t0 = time.monotonic()
+    axi_max, gefunden = 0, False
+    while time.monotonic() - t0 < 0.2:
+        axi_max = max(axi_max, reg.r(GLB + 0x1c))
+        if reg.r(BSM + 0x1c) & 4:
+            gefunden = True
+        time.sleep(0.0005)
+    zeiger = reg.r(BSM + 0x04)
+    nachher = iommu_status(reg)
+    z = zustand(reg)
+    frei = bus_frei(reg, fd)
+    reg.w(MMU_CFG, cfg_alt)
+    reg.w(GLB + 0x134, reg.r(GLB + 0x134) & ~0x00800000)
+    print('  %-8s %-20s %#012x  %s  AXI max %#x  Zeiger %#010x  %s -> %s' % (
+        art, name, adresse, 'STARTCODE' if gefunden else 'kein Startc.', axi_max, zeiger, z, frei))
+    print('           IOMMU-Status geaendert: %s' % iommu_diff(vorher, nachher))
+
+
+def wie_bib(reg, fd):
+    heap = os.open('/dev/dma_heap/system', os.O_RDWR)
+    groesse = 1 << 20
+    daten = bytearray(struct.pack('<QIIQ', groesse, 0, os.O_RDWR | os.O_CLOEXEC, 0))
+    ap = (ctypes.c_char * len(daten)).from_buffer(daten)
+    ioctl(heap, DMA_HEAP_ALLOC, ctypes.addressof(ap))
+    dmafd = struct.unpack_from('<QIIQ', daten)[1]
+    m = mmap.mmap(dmafd, groesse, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+    for i in range(0, groesse, SEITE):
+        m[i:i + 7] = MUSTER[:7]
+    kd = bytearray(struct.pack('<iiQQB7x', dmafd, 0, groesse, 0, 0))
+    kp = (ctypes.c_char * len(kd)).from_buffer(kd)
+    ioctl(fd, VSP_GET_IOVA, ctypes.addressof(kp))
+    iova = struct.unpack_from('<iiQQB7x', kd)[3]
+    print('--- Puffer 1 MiB aus dem DMA-Heap, IOVA %#x' % iova)
+    wie_bib_versuch(reg, fd, iova, 'an', 'IOVA', m)
+    wie_bib_versuch(reg, fd, iova, 'bypass', 'IOVA', m)
+    ioctl(fd, VSP_FREE_IOVA, ctypes.addressof(kp))
+    # ohne IOMMU: eigene Seiten, physische Adressen (4 Stueck ueber den Bereich verteilt)
+    anzahl = 1024
+    anon = mmap.mmap(-1, anzahl * SEITE)
+    basis = ctypes.addressof(ctypes.c_char.from_buffer(anon))
+    for i in range(anzahl):
+        anon[i * SEITE:i * SEITE + 7] = MUSTER[:7]
+    libc.mlock(ctypes.c_void_p(basis), ctypes.c_size_t(anzahl * SEITE))
+    seiten = sorted({phys(basis + i * SEITE) for i in range(anzahl)} - {None})
+    _ = bytearray(16 * 1024 * 1024)
+    for a in sorted({seiten[round(k * (len(seiten) - 1) / 3)] for k in range(4)}) if seiten else []:
+        wie_bib_versuch(reg, fd, a, 'aus', 'eigene Seite', None)
+
+
+def dma_puffer(heap, fd, groesse, inhalt=b'\xff', kopf=b''):
+    daten = bytearray(struct.pack('<QIIQ', groesse, 0, os.O_RDWR | os.O_CLOEXEC, 0))
+    ap = (ctypes.c_char * len(daten)).from_buffer(daten)
+    ioctl(heap, DMA_HEAP_ALLOC, ctypes.addressof(ap))
+    dmafd = struct.unpack_from('<QIIQ', daten)[1]
+    m = mmap.mmap(dmafd, groesse, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+    m[:] = inhalt * groesse
+    m[0:len(kopf)] = kopf                       # vor dem Abbilden schreiben
+    kd = bytearray(struct.pack('<iiQQB7x', dmafd, 0, groesse, 0, 0))
+    kp = (ctypes.c_char * len(kd)).from_buffer(kd)
+    ioctl(fd, VSP_GET_IOVA, ctypes.addressof(kp))
+    return struct.unpack_from('<iiQQB7x', kd)[3], m, kd, kp
+
+
+def abstand(reg, fd):
+    """Gegenprobe zu ueberlauf: ein 32-MiB-Fuellpuffer belegt das obere Ende des IOMMU-Fensters,
+    der Testpuffer ohne Startcode liegt dadurch weit unter dem Fensterende (0x30000000)."""
+    heap = os.open('/dev/dma_heap/system', os.O_RDWR)
+    fiova, fm, fkd, fkp = dma_puffer(heap, fd, 32 << 20)
+    iova, m, kd, kp = dma_puffer(heap, fd, 64 << 10)
+    ende = (reg.r(0x1c) + reg.r(0x20) + 1) << 12
+    print('Fuellpuffer IOVA %#x, Testpuffer IOVA %#x, Abstand zum Fensterende %d MiB' % (
+        fiova, iova, (ende - iova) >> 20))
+    for runde in (1, 2):
+        ioctl(fd, VSP_RESET)
+        cfg_alt = reg.r(MMU_CFG)
+        reg.w(MMU_CFG, cfg_alt | 1)
+        vorher = iommu_status(reg)
+        reg.w(GLB + 0x10, 0xd0)
+        reg.w(GLB + 0x20, 0x4)
+        reg.w(GLB + 0x134, reg.r(GLB + 0x134) | 0x00800000)
+        reg.w(GLB + 0x80, iova >> 4)
+        reg.w(BSM + 0x08, 6)
+        reg.w(BSM + 0x04, 0xC0000000)
+        reg.w(BSM + 0x00, 0xC0FFFFFC)
+        t0, axi_max = time.monotonic(), 0
+        while time.monotonic() - t0 < 0.5:
+            axi_max = max(axi_max, reg.r(GLB + 0x1c))
+            time.sleep(0.0002)
+        nachher = iommu_status(reg)
+        z = zustand(reg)
+        frei = bus_frei(reg, fd)
+        reg.w(MMU_CFG, cfg_alt)
+        reg.w(GLB + 0x134, reg.r(GLB + 0x134) & ~0x00800000)
+        print('  Runde %d: AXI max %#x  +0x54=%x +0xac=%x  %s -> %s' % (
+            runde, axi_max, nachher[0x54], nachher[0xac], z, frei))
+        print('           IOMMU-Status geaendert: %s' % iommu_diff(vorher, nachher))
+    ioctl(fd, VSP_FREE_IOVA, ctypes.addressof(kp))
+    ioctl(fd, VSP_FREE_IOVA, ctypes.addressof(fkp))
+
+
+def bits(reg, fd):
+    """Welche Einstellung braucht die Startcode-Suche? Die Bibliothek setzt GLB+0x134 Bit 23
+    erst NACH der Zeitueberschreitung und schreibt BSM+0x08 womoeglich nicht. Hier alle
+    Kombinationen mit Startcode an Byte 0 (wie im Strompuffer der Bibliothek)."""
+    heap = os.open('/dev/dma_heap/system', os.O_RDWR)
+    iova, m, kd, kp = dma_puffer(heap, fd, 2 << 20, b'\x00',
+                                 bytes.fromhex('0000000167' '42c00bd902c4ec04400000'))
+    print('Strompuffer 2 MiB, IOVA %#x, Anfang %s' % (iova, m[0:16].hex(' ')))
+    for bit23 in (False, True):
+        for befehl in (6, None):
+            for bit30 in (True, False):
+                ioctl(fd, VSP_RESET)
+                cfg_alt = reg.r(MMU_CFG)
+                reg.w(MMU_CFG, cfg_alt | 1)
+                g134 = reg.r(GLB + 0x134)
+                reg.w(GLB + 0x10, 0xd0)
+                reg.w(GLB + 0x20, 0x4)
+                reg.w(GLB + 0x134, (g134 | 0x00800000) if bit23 else (g134 & ~0x00800000))
+                reg.w(GLB + 0x80, iova >> 4)
+                if befehl is not None:
+                    reg.w(BSM + 0x08, befehl)
+                obere = 0xC0000000 if bit30 else 0x80000000
+                reg.w(BSM + 0x04, obere)
+                reg.w(BSM + 0x00, obere | 0x00FFFFFC)
+                t0, gefunden = time.monotonic(), None
+                while time.monotonic() - t0 < 0.1:
+                    if reg.r(BSM + 0x1c) & 4:
+                        gefunden = (time.monotonic() - t0) * 1000
+                        break
+                    time.sleep(0.0002)
+                zeiger = reg.r(BSM + 0x04) & 0x3fffffff
+                z = zustand(reg)
+                frei = bus_frei(reg, fd)
+                reg.w(MMU_CFG, cfg_alt)
+                reg.w(GLB + 0x134, g134)
+                print('  Bit23 %-4s BSM08 %-6s Bit30 %-4s -> %-22s Zeiger %#9x  %s -> %s' % (
+                    'an' if bit23 else 'aus', str(befehl) if befehl is not None else 'nicht',
+                    'an' if bit30 else 'aus',
+                    'STARTCODE nach %.1f ms' % gefunden if gefunden is not None else 'kein Startcode',
+                    zeiger, z, frei))
+    ioctl(fd, VSP_FREE_IOVA, ctypes.addressof(kp))
+
+
+TESTDATEI = '/srv/vsp-android/test/test.h264'
+
+
+def suche(reg, adresse, laenge_s=0.05):
+    """Startcode-Suche genau wie H264Dec_cfg_bsm der Bibliothek (ohne RESET davor)."""
+    t0 = time.monotonic()
+    while reg.r(BSM + 0x18) & 0x08000000 and time.monotonic() - t0 < 0.01:
+        pass                                           # warten bis BSM frei (Bit 27)
+    reg.w(GLB + 0x80, (adresse & ~0xf) >> 4)
+    reg.w(BSM + 0x08, 6)
+    reg.w(BSM + 0x04, 0xC0000000 | (adresse & 0xf))
+    reg.w(BSM + 0x00, 0xC0FFFFFC)
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < laenge_s:
+        if reg.r(BSM + 0x1c) & 4:
+            return True
+    return False
+
+
+def zweimal(reg, fd):
+    """Die Bibliothek sucht zweimal hintereinander ohne RESET: erst in get_startcode_len,
+    dann in get_nalu_info. Ablauf dazwischen wie in der Bibliothek: BSM+0x34 lesen,
+    warten bis BSM frei, BSM+0x04 = 0. Bewertet wird, ob der Zeiger danach STEHT -
+    das "gefunden"-Bit allein kann noch von der ersten Suche stammen."""
+    with open(TESTDATEI, 'rb') as f:
+        strom = f.read(2 << 20)
+    heap = os.open('/dev/dma_heap/system', os.O_RDWR)
+    iova, m, kd, kp = dma_puffer(heap, fd, 2 << 20, b'\x00', strom)
+    print('test.h264 %d Bytes im Puffer, IOVA %#x, Anfang %s' % (len(strom), iova, m[0:16].hex(' ')))
+    for art in ('wie Bibliothek', 'INT_CLR Bit 0', 'INT_CLR alle', 'RESET'):
+        ioctl(fd, VSP_RESET)
+        cfg_alt = reg.r(MMU_CFG)
+        reg.w(MMU_CFG, cfg_alt | 1)
+        reg.w(GLB + 0x10, 0xd0)
+        reg.w(GLB + 0x28, 0)
+        reg.w(GLB + 0x20, 0x4)
+        eins = suche(reg, iova)
+        time.sleep(0.002)
+        z1 = reg.r(BSM + 0x04) & 0x3fffffff
+        b34, b38 = reg.r(BSM + 0x34), reg.r(BSM + 0x38)
+        reg.w(GLB + 0x34, b38)                         # wie die Bibliothek
+        t0 = time.monotonic()
+        while reg.r(BSM + 0x18) & 0x08000000 and time.monotonic() - t0 < 0.01:
+            pass
+        reg.w(BSM + 0x04, 0)
+        if art == 'INT_CLR Bit 0':
+            reg.w(GLB + 0x08, 0x1)
+        elif art == 'INT_CLR alle':
+            reg.w(GLB + 0x08, 0x1fff)
+        elif art == 'RESET':
+            ioctl(fd, VSP_RESET)
+            reg.w(MMU_CFG, cfg_alt | 1)
+            reg.w(GLB + 0x10, 0xd0)
+            reg.w(GLB + 0x20, 0x4)
+        vor = 'RAW %x BSM1c %x' % (reg.r(GLB + 0x0c), reg.r(BSM + 0x1c))
+        zwei = suche(reg, iova + (b34 & 0xffff))
+        za = reg.r(BSM + 0x04) & 0x3fffffff
+        time.sleep(0.002)
+        zb = reg.r(BSM + 0x04) & 0x3fffffff
+        z = zustand(reg)
+        frei = bus_frei(reg, fd)
+        reg.w(MMU_CFG, cfg_alt)
+        print('  %-15s 1.: %-4s Zeiger %#x (BSM34 %#x) | vor 2.: %s | 2.: %-4s Zeiger %#x -> %#x %s | %s -> %s' % (
+            art, 'JA' if eins else 'NEIN', z1, b34, vor, 'JA' if zwei else 'NEIN', za, zb,
+            'STEHT' if za == zb else 'LAEUFT WEITER', z, frei))
+    ioctl(fd, VSP_FREE_IOVA, ctypes.addressof(kp))
+
+
+DMA_BUF_IOCTL_SYNC = 0x40086200        # _IOW('b', 0, struct dma_buf_sync)
+
+
+def dmabuf_sync(dmafd, ende):
+    flags = (4 if ende else 0) | 3       # START/END | READ|WRITE
+    b = bytearray(struct.pack('<Q', flags))
+    p = (ctypes.c_char * 8).from_buffer(b)
+    ioctl(dmafd, DMA_BUF_IOCTL_SYNC, ctypes.addressof(p))
+
+
+def satzende(reg, fd):
+    """Nachbau der Lage der Bibliothek: im Strompuffer steht nur EIN NAL (das SPS),
+    dahinter Nullen. Die Bibliothek schreibt in get_startcode_len selbst einen Startcode
+    00 00 00 01 hinter das NAL - per CPU, NACHDEM der Puffer abgebildet und abgeglichen
+    wurde. Liegt der noch im CPU-Cache, sieht der VSP ihn nicht und sucht endlos weiter."""
+    with open(TESTDATEI, 'rb') as f:
+        strom = f.read(4096)
+    ende = strom.find(b'\x00\x00\x00\x01', 4)
+    nal = strom[:ende if ende > 0 else 64]
+    print('erstes NAL (SPS): %d Bytes: %s' % (len(nal), nal.hex(' ')))
+    heap = os.open('/dev/dma_heap/system', os.O_RDWR)
+    for art in ('ohne Endmarke', 'Endmarke ohne Abgleich', 'Endmarke + Abgleich', 'Endmarke vor Abbildung'):
+        daten = bytearray(struct.pack('<QIIQ', 2 << 20, 0, os.O_RDWR | os.O_CLOEXEC, 0))
+        ap = (ctypes.c_char * len(daten)).from_buffer(daten)
+        ioctl(heap, DMA_HEAP_ALLOC, ctypes.addressof(ap))
+        dmafd = struct.unpack_from('<QIIQ', daten)[1]
+        m = mmap.mmap(dmafd, 2 << 20, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        m[0:len(nal)] = nal
+        marke = b'\x00\x00\x00\x01'
+        if art == 'Endmarke vor Abbildung':
+            m[len(nal):len(nal) + 4] = marke
+        kd = bytearray(struct.pack('<iiQQB7x', dmafd, 0, 2 << 20, 0, 0))
+        kp = (ctypes.c_char * len(kd)).from_buffer(kd)
+        ioctl(fd, VSP_GET_IOVA, ctypes.addressof(kp))
+        iova = struct.unpack_from('<iiQQB7x', kd)[3]
+        ioctl(fd, VSP_RESET)
+        if art in ('Endmarke ohne Abgleich', 'Endmarke + Abgleich'):
+            if art == 'Endmarke + Abgleich':
+                dmabuf_sync(dmafd, False)
+            m[len(nal):len(nal) + 4] = marke             # wie die Bibliothek: nach dem Abbilden
+            if art == 'Endmarke + Abgleich':
+                dmabuf_sync(dmafd, True)
+        cfg_alt = reg.r(MMU_CFG)
+        reg.w(GLB + 0x10, 0xd0)
+        reg.w(GLB + 0x28, 0)
+        reg.w(GLB + 0x20, 0x4)
+        eins = suche(reg, iova)
+        b34 = reg.r(BSM + 0x34)
+        t0 = time.monotonic()
+        while reg.r(BSM + 0x18) & 0x08000000 and time.monotonic() - t0 < 0.01:
+            pass
+        reg.w(BSM + 0x04, 0)
+        zwei = suche(reg, iova + (b34 & 0xffff))
+        za = reg.r(BSM + 0x04) & 0x3fffffff
+        time.sleep(0.002)
+        zb = reg.r(BSM + 0x04) & 0x3fffffff
+        z = zustand(reg)
+        frei = bus_frei(reg, fd)
+        reg.w(MMU_CFG, cfg_alt)
+        print('  %-24s 1.: %-4s 2.: %-4s Zeiger %#x -> %#x %-13s | %s -> %s' % (
+            art, 'JA' if eins else 'NEIN', 'JA' if zwei else 'NEIN', za, zb,
+            'STEHT' if za == zb else 'LAEUFT WEITER', z, frei))
+        ioctl(fd, VSP_FREE_IOVA, ctypes.addressof(kp))
+        m.close()
+        os.close(dmafd)
+
+
+def ueberlauf(reg, fd):
+    """Kleiner Puffer ohne Startcode: der Decoder sucht weiter, ueber das Pufferende hinaus.
+    Zeigt, ob dann der IOMMU-Fehler (+0xac) und der Haenger kommen wie bei der Bibliothek."""
+    print('IOMMU-Grundregister: ' + '  '.join('+%#04x=%x' % (o, reg.r(o)) for o in range(0, 0x40, 4)))
+    heap = os.open('/dev/dma_heap/system', os.O_RDWR)
+    for groesse, ende_startcode in ((64 << 10, False), (64 << 10, True), (1 << 20, False)):
+        daten = bytearray(struct.pack('<QIIQ', groesse, 0, os.O_RDWR | os.O_CLOEXEC, 0))
+        ap = (ctypes.c_char * len(daten)).from_buffer(daten)
+        ioctl(heap, DMA_HEAP_ALLOC, ctypes.addressof(ap))
+        dmafd = struct.unpack_from('<QIIQ', daten)[1]
+        m = mmap.mmap(dmafd, groesse, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        m[:] = b'\xff' * groesse
+        if ende_startcode:                       # Startcode erst ganz am Ende des Puffers
+            m[groesse - 16:groesse - 9] = MUSTER[:7]
+        kd = bytearray(struct.pack('<iiQQB7x', dmafd, 0, groesse, 0, 0))
+        kp = (ctypes.c_char * len(kd)).from_buffer(kd)
+        ioctl(fd, VSP_GET_IOVA, ctypes.addressof(kp))
+        iova = struct.unpack_from('<iiQQB7x', kd)[3]
+        ioctl(fd, VSP_RESET)
+        cfg_alt = reg.r(MMU_CFG)
+        reg.w(MMU_CFG, cfg_alt | 1)
+        vorher = iommu_status(reg)
+        reg.w(GLB + 0x10, 0xd0)
+        reg.w(GLB + 0x20, 0x4)
+        reg.w(GLB + 0x134, reg.r(GLB + 0x134) | 0x00800000)
+        reg.w(GLB + 0x80, iova >> 4)
+        reg.w(BSM + 0x08, 6)
+        reg.w(BSM + 0x04, 0xC0000000)
+        reg.w(BSM + 0x00, 0xC0FFFFFC)
+        t0 = time.monotonic()
+        axi_max, gefunden, fehler_ms = 0, False, None
+        while time.monotonic() - t0 < 0.5:
+            axi_max = max(axi_max, reg.r(GLB + 0x1c))
+            if fehler_ms is None and reg.r(0xac):
+                fehler_ms = (time.monotonic() - t0) * 1000
+            if reg.r(BSM + 0x1c) & 4:
+                gefunden = True
+                break
+            time.sleep(0.0002)
+        zeiger = reg.r(BSM + 0x04) & 0x3fffffff
+        nachher = iommu_status(reg)
+        z = zustand(reg)
+        frei = bus_frei(reg, fd)
+        reg.w(MMU_CFG, cfg_alt)
+        reg.w(GLB + 0x134, reg.r(GLB + 0x134) & ~0x00800000)
+        print('--- Puffer %4d KiB, Startcode %-9s IOVA %#x' % (
+            groesse >> 10, 'am Ende' if ende_startcode else 'keiner', iova))
+        print('    %s  Zeiger %#x (%s Pufferende)  AXI max %#x  IOMMU-Fehler %s' % (
+            'STARTCODE' if gefunden else 'kein Startc.', zeiger,
+            'hinter' if zeiger > groesse else 'vor', axi_max,
+            'nach %.1f ms' % fehler_ms if fehler_ms is not None else 'keiner'))
+        print('    %s -> %s' % (z, frei))
+        print('    IOMMU-Status geaendert: %s' % iommu_diff(vorher, nachher))
+        ioctl(fd, VSP_FREE_IOVA, ctypes.addressof(kp))
+        m.close()
+        os.close(dmafd)
+
+
+def phys(adr):
+    """Physische Adresse einer Seite des eigenen Speichers (root, /proc/self/pagemap)."""
+    with open('/proc/self/pagemap', 'rb') as f:
+        f.seek(adr // SEITE * 8)
+        e = struct.unpack('<Q', f.read(8))[0]
+    if not e >> 63 & 1:
+        return None
+    return (e & ((1 << 55) - 1)) * SEITE
+
+
+def lesetest(reg, fd):
+    ergebnisse = []
+    # 1. wie die Bibliothek: Puffer aus dem DMA-Heap, ueber die IOMMU abgebildet
+    heap = os.open('/dev/dma_heap/system', os.O_RDWR)
+    daten = bytearray(struct.pack('<QIIQ', SEITE * 16, 0, os.O_RDWR | os.O_CLOEXEC, 0))
+    puffer = (ctypes.c_char * len(daten)).from_buffer(daten)
+    ioctl(heap, DMA_HEAP_ALLOC, ctypes.addressof(puffer))
+    dmafd = struct.unpack_from('<QIIQ', daten)[1]
+    m = mmap.mmap(dmafd, SEITE * 16, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+    m[:SEITE] = MUSTER
+    karte_daten = bytearray(struct.pack('<iiQQB7x', dmafd, 0, SEITE * 16, 0, 0))
+    kp = (ctypes.c_char * len(karte_daten)).from_buffer(karte_daten)
+    ioctl(fd, VSP_GET_IOVA, ctypes.addressof(kp))
+    iova = struct.unpack_from('<iiQQB7x', karte_daten)[3]
+    print('--- ueber die IOMMU (wie die Android-Bibliothek)')
+    ergebnisse.append(ein_versuch(reg, fd, iova, True, 'DMA-Heap, IOVA'))
+    ioctl(fd, VSP_FREE_IOVA, ctypes.addressof(kp))
+
+    # 2. ohne IOMMU, physische Adressen eigener Seiten aus moeglichst verschiedenen Bereichen
+    print('--- ohne IOMMU, physische Adressen (Inhalt egal: gemessen wird, ob der Speicher antwortet)')
+    anzahl = 2048
+    anon = mmap.mmap(-1, anzahl * SEITE)
+    basis = ctypes.addressof(ctypes.c_char.from_buffer(anon))
+    for i in range(anzahl):
+        anon[i * SEITE:i * SEITE + 7] = MUSTER[:7]
+    libc.mlock(ctypes.c_void_p(basis), ctypes.c_size_t(anzahl * SEITE))
+    seiten = sorted({phys(basis + i * SEITE) for i in range(anzahl)} - {None})
+    if not seiten:
+        print('  keine physischen Adressen lesbar (pagemap) - nur root kann das')
+    else:
+        # bis zu 8 Seiten, gleichmaessig ueber den gefundenen Bereich verteilt
+        auswahl = [seiten[round(k * (len(seiten) - 1) / 7)] for k in range(8)] if len(seiten) >= 8 else seiten
+        _ = bytearray(16 * 1024 * 1024)     # Caches verdraengen, damit das Muster im DDR steht
+        for a in sorted(set(auswahl)):
+            ergebnisse.append(ein_versuch(reg, fd, a, False, 'eigene Seite'))
+    print('--- Ergebnis: %d von %d Versuchen mit Antwort' % (sum(ergebnisse), len(ergebnisse)))
+
+
+def main():
+    befehl = sys.argv[1] if len(sys.argv) > 1 else ''
+    if befehl not in ('karte', 'lesetest', 'wie_bib', 'ueberlauf', 'abstand', 'bits', 'zweimal',
+                      'satzende'):
+        sys.exit('Aufruf: vsp_forscher.py karte|lesetest|wie_bib|ueberlauf|abstand|bits|zweimal|satzende')
+    fd = os.open(GERAET, os.O_RDWR)
+    ioctl(fd, VSP_ACQUAIRE)
+    ioctl(fd, VSP_ENABLE)
+    try:
+        reg = Register(fd)
+        if befehl == 'karte':
+            karte(reg)
+        elif befehl == 'satzende':
+            print('Ruhezustand: %s' % zustand(reg))
+            satzende(reg, fd)
+        elif befehl == 'zweimal':
+            print('Ruhezustand: %s' % zustand(reg))
+            zweimal(reg, fd)
+        elif befehl == 'bits':
+            print('Ruhezustand: %s' % zustand(reg))
+            bits(reg, fd)
+        elif befehl == 'abstand':
+            print('Ruhezustand: %s' % zustand(reg))
+            abstand(reg, fd)
+        elif befehl == 'ueberlauf':
+            print('Ruhezustand: %s' % zustand(reg))
+            ueberlauf(reg, fd)
+        elif befehl == 'wie_bib':
+            print('Ruhezustand: %s' % zustand(reg))
+            wie_bib(reg, fd)
+        else:
+            print('Ruhezustand: %s' % zustand(reg))
+            lesetest(reg, fd)
+    finally:
+        ioctl(fd, VSP_DISABLE)
+        ioctl(fd, VSP_RELEASE)
+        os.close(fd)
+
+
+main()
