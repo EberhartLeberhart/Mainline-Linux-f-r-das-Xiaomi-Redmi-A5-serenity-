@@ -20,11 +20,14 @@
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
+#include <linux/iosys-map.h>
 #include <linux/dma-mapping.h>
 #include <linux/fs.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
+#include <linux/kthread.h>
+#include <linux/ktime.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -39,6 +42,33 @@
 static bool selbsttest = true;
 module_param(selbsttest, bool, 0444);
 MODULE_PARM_DESC(selbsttest, "Beim Laden Reset, Interrupt und IOMMU pruefen (Etappe 3a/3b)");
+
+/*
+ * Mitschnitt (29.11.): Solange der VSP eingeschaltet ist, liest ein Thread alle ~0,1 ms die IOMMU-
+ * (+0x0..0xff), globalen (+0x1000..0x11ff) und die bekannten BSM-Register (+0x8000..0x8008, 0x8018,
+ * 0x801c) und meldet jede Aenderung mit Zeit seit ENABLE. Dazu jedes ioctl. So wird sichtbar, was die
+ * Android-Bibliothek einstellt. Nur lesend; weitere BSM-Register werden nicht gelesen, weil ein
+ * Lesezugriff dort Daten aus dem Puffer verbrauchen koennte.
+ */
+static bool mitschnitt;
+module_param(mitschnitt, bool, 0644);
+
+/*
+ * Schutzzone am oberen Ende des IOMMU-Fensters (0x20000000..0x2fffffff).
+ * Die IOVA-Vergabe arbeitet von oben nach unten, die Puffer liegen also direkt
+ * unter 0x30000000. Die Bitstrom-Einheit liest bis zur eingestellten Laenge
+ * (die Android-Bibliothek nimmt 16 MiB) ueber das Pufferende hinaus voraus;
+ * ein Zugriff ausserhalb des Fensters loest einen IOMMU-Fehler aus
+ * (+0xac = 1, +0x54 = 0x30000) und die AXI-Anfrage bleibt fuer immer haengen.
+ * Gemessen 29.11.2026 mit vsp_forscher.py ueberlauf.
+ * Abhilfe: beim Laden wird das oberste Stueck des Fensters mit einer einzigen
+ * Nullseite belegt, dann landet jedes Vorauslesen auf dieser Seite.
+ */
+static bool cache_abgleich = true;
+static unsigned int schutz_mib = 32;
+module_param(schutz_mib, uint, 0444);
+MODULE_PARM_DESC(schutz_mib, "Schutzzone am Fensterende in MiB (0 = aus)");
+MODULE_PARM_DESC(mitschnitt, "Registeraenderungen waehrend des Betriebs ins Protokoll (Fehlersuche)");
 
 /* --- Schnittstelle wie Unisocs sprd_vsp.h --- */
 #define SPRD_VSP_IOCTL_MAGIC	'm'
@@ -99,6 +129,11 @@ struct vsp_iommu_map_data {
 
 struct redmi_vsp_fh;
 
+#define MS_MMU_N	(0x100 / 4)
+#define MS_GLB_N	(0x200 / 4)
+static const u16 ms_bsm_off[] = { 0x00, 0x04, 0x08, 0x18, 0x1c };
+#define MS_N		(MS_MMU_N + MS_GLB_N + ARRAY_SIZE(ms_bsm_off))
+
 struct redmi_vsp {
 	struct device *dev;
 	void __iomem *base;
@@ -117,6 +152,14 @@ struct redmi_vsp {
 	atomic_t instances;
 	u32 freq_level;
 	u32 scene;
+
+	struct page *schutz_seite;	/* Schutzzone am Fensterende */
+	struct sg_table schutz_sgt;
+	bool schutz_an;
+
+	struct task_struct *ms_thread;	/* Mitschnitt */
+	ktime_t ms_start;
+	u32 ms_alt[MS_N];
 };
 
 struct redmi_vsp_map {
@@ -230,6 +273,208 @@ static void redmi_vsp_map_frei(struct redmi_vsp_map *m)
 	kfree(m);
 }
 
+/*
+ * Cache-Abgleich. Die Puffer kommen aus dem gecachten system-Heap. Abgeglichen
+ * wird sonst nur einmal beim Abbilden (GET_IOVA); die Android-Bibliothek
+ * bildet ihre Puffer aber einmal ab und schreibt den Bitstrom danach fuer
+ * jedes Bild neu hinein. Ohne Abgleich sieht der VSP veraltete Daten.
+ * Vor dem Start (RESET) also zum Geraet, nach dem Bild (RELEASE/DISABLE)
+ * zurueck zur CPU.
+ */
+static void redmi_vsp_sync(struct redmi_vsp_fh *fh, bool zum_geraet)
+{
+	struct redmi_vsp *vsp = fh->vsp;
+	struct redmi_vsp_map *m;
+
+	mutex_lock(&fh->maps_lock);
+	list_for_each_entry(m, &fh->maps, list) {
+		if (zum_geraet)
+			dma_sync_sgtable_for_device(vsp->dev, m->sgt, DMA_BIDIRECTIONAL);
+		else
+			dma_sync_sgtable_for_cpu(vsp->dev, m->sgt, DMA_BIDIRECTIONAL);
+	}
+	mutex_unlock(&fh->maps_lock);
+}
+
+/* Fuer den Mitschnitt: alle abgebildeten Puffer mit den ersten Bytes (CPU-Sicht) */
+static void redmi_vsp_maps_zeigen(struct redmi_vsp_fh *fh)
+{
+	struct redmi_vsp *vsp = fh->vsp;
+	struct redmi_vsp_map *m;
+	struct iosys_map map;
+
+	mutex_lock(&fh->maps_lock);
+	list_for_each_entry(m, &fh->maps, list) {
+		if (!dma_buf_vmap_unlocked(m->dmabuf, &map) && !map.is_iomem) {
+			dev_info(vsp->dev, "MS Puffer IOVA 0x%08llx %7llu Bytes: %*ph\n",
+				 m->iova, m->size, 16, map.vaddr);
+			dma_buf_vunmap_unlocked(m->dmabuf, &map);
+		} else {
+			dev_info(vsp->dev, "MS Puffer IOVA 0x%08llx %7llu Bytes\n", m->iova, m->size);
+		}
+	}
+	mutex_unlock(&fh->maps_lock);
+}
+
+/*
+ * Gegenprobe im laufenden Betrieb der Bibliothek: bei RESET sucht der Treiber
+ * selbst einmal den Startcode im groessten Puffer der Bibliothek (dem
+ * Strompuffer), genau wie vsp_forscher.py. Findet er ihn, ist die
+ * Geraete-Sicht auf den Puffer in Ordnung und der Fehler liegt im Ablauf
+ * der Bibliothek; findet er ihn nicht, sieht der VSP andere Daten als die CPU.
+ */
+static bool gegenprobe;
+module_param(gegenprobe, bool, 0644);
+MODULE_PARM_DESC(gegenprobe, "bei RESET selbst den Startcode im Strompuffer suchen");
+
+static void redmi_vsp_gegenprobe(struct redmi_vsp_fh *fh)
+{
+	struct redmi_vsp *vsp = fh->vsp;
+	void __iomem *g = vsp->base + GLB_BASE, *b = vsp->base + 0x8000;
+	struct redmi_vsp_map *m, *gross = NULL;
+	u32 b04, b18, b1c, axi, raw;
+	int i;
+
+	mutex_lock(&fh->maps_lock);
+	list_for_each_entry(m, &fh->maps, list)
+		if (!gross || m->size > gross->size)
+			gross = m;
+	if (!gross) {
+		mutex_unlock(&fh->maps_lock);
+		return;
+	}
+	writel(0xd0, g + 0x10);
+	writel(0x4, g + 0x20);
+	writel(lower_32_bits(gross->iova) >> 4, g + 0x80);
+	writel(6, b + 0x08);
+	writel(0xC0000000, b + 0x04);
+	writel(0xC0FFFFFC, b + 0x00);
+	for (i = 0; i < 5000; i++) {
+		if (readl(b + 0x1c) & BIT(2))
+			break;
+		udelay(1);
+	}
+	b04 = readl(b + 0x04);
+	b18 = readl(b + 0x18);
+	b1c = readl(b + 0x1c);
+	axi = readl(g + VSP_AXI_STS);
+	raw = readl(g + VSP_INT_RAW);
+	dev_info(vsp->dev, "MS Gegenprobe IOVA 0x%08llx: %s nach %d us, BSM04 %08x BSM18 %08x BSM1c %08x AXI %x RAW %x\n",
+		 gross->iova, (b1c & BIT(2)) ? "STARTCODE" : "kein Startcode", i, b04, b18, b1c, axi, raw);
+	mutex_unlock(&fh->maps_lock);
+	/* Bus anhalten wie die Bibliothek; der folgende RESET raeumt den Rest */
+	writel(3, g + 0x18);
+	for (i = 0; i < 1000 && readl(g + VSP_AXI_STS); i++)
+		udelay(1);
+	writel(0, g + 0x18);
+}
+
+/*
+ * Zweite Gegenprobe: zwei Suchen hintereinander wie die Bibliothek, aber in C
+ * und damit so schnell wie sie. Zwischen "BSM+0x04 = 0" und der neuen
+ * Einstellung wird 0, 1, 10 oder 100 us gewartet. Zeigt, ob die Bibliothek
+ * schlicht zu schnell fuer die Bitstrom-Einheit ist.
+ */
+static bool gegenprobe2;
+module_param(gegenprobe2, bool, 0644);
+MODULE_PARM_DESC(gegenprobe2, "bei RESET zwei Suchen mit verschiedenen Pausen pruefen");
+
+static bool gp_suche_l(void __iomem *g, void __iomem *b, u64 iova, u32 off, u32 laenge)
+{
+	int i;
+
+	for (i = 0; i < 1000 && (readl(b + 0x18) & BIT(27)); i++)
+		udelay(1);
+	writel(lower_32_bits(iova + (off & ~0xfu)) >> 4, g + 0x80);
+	writel(6, b + 0x08);
+	writel(0xC0000000 | (off & 0xf), b + 0x04);
+	writel(laenge, b + 0x00);
+	for (i = 0; i < 262143; i++)
+		if (readl(b + 0x1c) & BIT(2))
+			return true;
+	return false;
+}
+
+static void redmi_vsp_gegenprobe2(struct redmi_vsp_fh *fh)
+{
+	/*
+	 * Zwischenschritt vor der 2. Suche. Python-Forscher (klappt) und C-Probe
+	 * (scheitert) unterscheiden sich darin, dass Python vorher RAW liest.
+	 */
+	/*
+	 * Laenge in BSM+0x00 wie die Bibliothek sie rechnet: (Ende - Versatz) | 0x80000000.
+	 * Ihr "Ende" kommt aus Feld 196 der Eingabe; unser Testprogramm laesst es 0,
+	 * dann ist die 1. Laenge 0x80000000 und die 2. 0xfffffffc.
+	 */
+	static const char * const art[] = { "c0fffffc", "wie Bib.", "Ende=2MiB", "Ende=NAL+4" };
+	static const u32 l1[] = { 0xC0FFFFFC, 0x80000000, 0x80200000, 0x8000001e };
+	static const u32 l2[] = { 0xC0FFFFFC, 0xFFFFFFFC, 0x801ffffc, 0x8000001a };
+	struct redmi_vsp *vsp = fh->vsp;
+	void __iomem *g = vsp->base + GLB_BASE, *b = vsp->base + 0x8000;
+	struct redmi_vsp_map *m, *gross = NULL;
+	unsigned int k;
+
+	mutex_lock(&fh->maps_lock);
+	list_for_each_entry(m, &fh->maps, list)
+		if (!gross || m->size > gross->size)
+			gross = m;
+	if (!gross)
+		goto aus;
+	for (k = 0; k < ARRAY_SIZE(art); k++) {
+		bool eins, zwei;
+		u32 b34, za, zb, vor1c;
+		int i;
+
+		redmi_vsp_reset(vsp);
+		writel(0xd0, g + 0x10);
+		writel(0, g + 0x28);
+		writel(0x4, g + 0x20);
+		eins = gp_suche_l(g, b, gross->iova, 0, l1[k]);
+		b34 = readl(b + 0x34);
+		writel(readl(b + 0x38), g + 0x34);
+		for (i = 0; i < 1000 && (readl(b + 0x18) & BIT(27)); i++)
+			udelay(1);
+		writel(0, b + 0x04);
+		vor1c = readl(b + 0x1c);
+		zwei = gp_suche_l(g, b, gross->iova, 4, l2[k]);
+		za = readl(b + 0x04) & 0x3fffffff;
+		udelay(50);
+		zb = readl(b + 0x04) & 0x3fffffff;
+		dev_info(vsp->dev, "MS Gegenprobe2 %-10s: 1. %s (BSM34 %x) | vor 2. BSM1c %x | 2. %s Zeiger %x -> %x %s\n",
+			 art[k], eins ? "JA" : "NEIN", b34, vor1c, zwei ? "JA" : "NEIN",
+			 za, zb, za == zb ? "STEHT" : "LAEUFT WEITER");
+		writel(3, g + 0x18);
+		for (i = 0; i < 1000 && readl(g + VSP_AXI_STS); i++)
+			udelay(1);
+		writel(0, g + 0x18);
+	}
+aus:
+	mutex_unlock(&fh->maps_lock);
+}
+
+/* bei jedem RESET die ersten 48 Bytes des Strompuffers (CPU-Sicht) zeigen */
+static bool strom_zeigen;
+module_param(strom_zeigen, bool, 0644);
+
+static void redmi_vsp_strom_zeigen(struct redmi_vsp_fh *fh)
+{
+	struct redmi_vsp_map *m, *gross = NULL;
+	struct iosys_map map;
+
+	mutex_lock(&fh->maps_lock);
+	list_for_each_entry(m, &fh->maps, list)
+		if (!gross || m->size > gross->size)
+			gross = m;
+	if (gross && !dma_buf_vmap_unlocked(gross->dmabuf, &map) && !map.is_iomem) {
+		dev_info(fh->vsp->dev, "STROM %*ph\n", 48, map.vaddr);
+		dma_buf_vunmap_unlocked(gross->dmabuf, &map);
+	}
+	mutex_unlock(&fh->maps_lock);
+}
+
+module_param(cache_abgleich, bool, 0644);
+MODULE_PARM_DESC(cache_abgleich, "Puffer vor/nach jedem Bild mit dem Cache abgleichen");
+
 static int redmi_vsp_get_iova(struct redmi_vsp_fh *fh, void __user *arg)
 {
 	struct redmi_vsp *vsp = fh->vsp;
@@ -325,6 +570,123 @@ static int redmi_vsp_free_iova(struct redmi_vsp_fh *fh, void __user *arg)
 /* ------------------------------------------------------------------ */
 /* Geraetedatei /dev/sprd_vsp                                         */
 
+static u32 ms_off(unsigned int i)
+{
+	if (i < MS_MMU_N)
+		return i * 4;
+	if (i < MS_MMU_N + MS_GLB_N)
+		return GLB_BASE + (i - MS_MMU_N) * 4;
+	return 0x8000 + ms_bsm_off[i - MS_MMU_N - MS_GLB_N];
+}
+
+static void ms_vergleich(struct redmi_vsp *vsp, bool erstmal)
+{
+	s64 us = ktime_us_delta(ktime_get(), vsp->ms_start);
+	unsigned int i;
+
+	for (i = 0; i < MS_N; i++) {
+		u32 v = readl(vsp->base + ms_off(i));
+
+		if (!erstmal && v != vsp->ms_alt[i])
+			dev_info(vsp->dev, "MS %8lld us  +%05x: %08x -> %08x\n",
+				 us, ms_off(i), vsp->ms_alt[i], v);
+		else if (erstmal && v)
+			dev_info(vsp->dev, "MS start      +%05x: %08x\n", ms_off(i), v);
+		vsp->ms_alt[i] = v;
+	}
+}
+
+/*
+ * Schnellmitschnitt: nach dem ersten RESET der Bibliothek 100 ms lang ohne
+ * Pause sechs Register lesen (GLB+0x80, GLB+0x0c RAW, BSM+0x00/04/18/1c) und
+ * jede Aenderung mit Nanosekunden festhalten. Ausgabe erst danach, damit das
+ * Lesen nicht gebremst wird. Zeigt die beiden Startcode-Suchen der Bibliothek.
+ */
+static bool schnell;
+module_param(schnell, bool, 0644);
+MODULE_PARM_DESC(schnell, "nach RESET 100 ms ohne Pause mitschneiden (GLB80/RAW/BSM)");
+
+#define SM_N		6
+#define SM_MAX		3000
+static const u16 sm_off[SM_N] = { 0x1080, 0x100c, 0x8000, 0x8004, 0x8018, 0x801c };
+static struct { u32 ns; u8 reg; u32 wert; } sm_log[SM_MAX];
+static atomic_t sm_laeuft;
+static unsigned int sm_anzahl = 250;	/* nur der Anfang zaehlt; sonst laeuft dmesg ueber */
+module_param(sm_anzahl, uint, 0644);
+static unsigned int sm_reset_nr = 2;	/* der 1. RESET ist nur die Probesitzung der Bibliothek */
+module_param(sm_reset_nr, uint, 0644);
+static unsigned int sm_resets;
+static struct task_struct *sm_faden;
+
+static int sm_fn(void *data)
+{
+	struct redmi_vsp *vsp = data;
+	u32 alt[SM_N], v;
+	ktime_t t0 = ktime_get();
+	unsigned int n = 0, i, runden = 0;
+	s64 ns;
+
+	for (i = 0; i < SM_N; i++) {
+		alt[i] = readl(vsp->base + sm_off[i]);
+		if (n < SM_MAX) {
+			sm_log[n].ns = 0; sm_log[n].reg = i; sm_log[n].wert = alt[i]; n++;
+		}
+	}
+	do {
+		ns = ktime_to_ns(ktime_sub(ktime_get(), t0));
+		for (i = 0; i < SM_N; i++) {
+			v = readl(vsp->base + sm_off[i]);
+			if (v != alt[i] && n < SM_MAX) {
+				sm_log[n].ns = ns; sm_log[n].reg = i; sm_log[n].wert = v; n++;
+				alt[i] = v;
+			}
+		}
+		runden++;
+	} while (ns < 100 * NSEC_PER_MSEC && n < min_t(unsigned int, sm_anzahl, SM_MAX) &&
+		 !kthread_should_stop());
+
+	dev_info(vsp->dev, "SM %u Aenderungen in %u Runden (%lld ns je Runde)\n",
+		 n, runden, runden ? ns / runden : 0);
+	for (i = 0; i < n; i++)
+		dev_info(vsp->dev, "SM %9u ns  +%04x = %08x\n",
+			 sm_log[i].ns, sm_off[sm_log[i].reg], sm_log[i].wert);
+	atomic_set(&sm_laeuft, 2);	/* nur einmal je Laden */
+	while (!kthread_should_stop())
+		msleep(5);
+	return 0;
+}
+
+static int ms_fn(void *data)
+{
+	struct redmi_vsp *vsp = data;
+
+	while (!kthread_should_stop()) {
+		ms_vergleich(vsp, false);
+		usleep_range(80, 120);
+	}
+	return 0;
+}
+
+static void ms_an(struct redmi_vsp *vsp)
+{
+	if (!mitschnitt || vsp->ms_thread)
+		return;
+	vsp->ms_start = ktime_get();
+	ms_vergleich(vsp, true);
+	vsp->ms_thread = kthread_run(ms_fn, vsp, "vsp-mitschnitt");
+	if (IS_ERR(vsp->ms_thread))
+		vsp->ms_thread = NULL;
+}
+
+static void ms_aus(struct redmi_vsp *vsp)
+{
+	if (!vsp->ms_thread)
+		return;
+	kthread_stop(vsp->ms_thread);
+	vsp->ms_thread = NULL;
+	dev_info(vsp->dev, "MS ende nach %lld us\n", ktime_us_delta(ktime_get(), vsp->ms_start));
+}
+
 static int redmi_vsp_enable(struct redmi_vsp_fh *fh)
 {
 	struct redmi_vsp *vsp = fh->vsp;
@@ -338,6 +700,7 @@ static int redmi_vsp_enable(struct redmi_vsp_fh *fh)
 	redmi_vsp_int_ruhe(vsp);
 	fh->enabled = true;
 	enable_irq(vsp->irq);
+	ms_an(vsp);
 	return 0;
 }
 
@@ -347,6 +710,11 @@ static void redmi_vsp_disable(struct redmi_vsp_fh *fh)
 
 	if (!fh->enabled)
 		return;
+	ms_aus(vsp);	/* vor dem Abschalten der Takte: der Mitschnitt liest Register */
+	if (sm_faden) {	/* ebenso der Schnellmitschnitt */
+		kthread_stop(sm_faden);
+		sm_faden = NULL;
+	}
 	/* erst den Interrupt aus, dann die Takte: der Handler liest Register */
 	disable_irq(vsp->irq);
 	redmi_vsp_int_ruhe(vsp);
@@ -375,6 +743,10 @@ static long redmi_vsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 	u32 wert;
 	long ret = 0;
 
+	if (vsp->ms_thread)
+		dev_info(vsp->dev, "MS %8lld us  ioctl %u\n",
+			 ktime_us_delta(ktime_get(), vsp->ms_start), _IOC_NR(cmd));
+
 	switch (cmd) {
 	case VSP_CONFIG_FREQ:
 		/* Takt bleibt vorerst fest bei 384 MHz; Stufe wird nur gemerkt */
@@ -387,6 +759,8 @@ static long redmi_vsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 	case VSP_ENABLE:
 		return redmi_vsp_enable(fh);
 	case VSP_DISABLE:
+		if (cache_abgleich)
+			redmi_vsp_sync(fh, false);
 		redmi_vsp_disable(fh);
 		break;
 	case VSP_ACQUAIRE:
@@ -403,6 +777,8 @@ static long redmi_vsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 		spin_unlock_irq(&vsp->owner_lock);
 		break;
 	case VSP_RELEASE:
+		if (cache_abgleich)
+			redmi_vsp_sync(fh, false);
 		redmi_vsp_release_hw(fh);
 		break;
 	case VSP_COMPLETE:
@@ -435,6 +811,26 @@ static long redmi_vsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 	case VSP_RESET:
 		if (!fh->acquired)
 			return -EPERM;
+		if (vsp->ms_thread)
+			redmi_vsp_maps_zeigen(fh);
+		if (strom_zeigen)
+			redmi_vsp_strom_zeigen(fh);
+		if (gegenprobe)
+			redmi_vsp_gegenprobe(fh);
+		if (gegenprobe2)
+			redmi_vsp_gegenprobe2(fh);
+		if (schnell && ++sm_resets == sm_reset_nr &&
+		    atomic_cmpxchg(&sm_laeuft, 0, 1) == 0) {
+			ret = redmi_vsp_reset(vsp);
+			sm_faden = kthread_run(sm_fn, vsp, "vsp-schnell");
+			if (IS_ERR(sm_faden)) {
+				sm_faden = NULL;
+				atomic_set(&sm_laeuft, 0);
+			}
+			return ret;
+		}
+		if (cache_abgleich)
+			redmi_vsp_sync(fh, true);
 		return redmi_vsp_reset(vsp);
 	case VSP_HW_INFO:
 		/* Unisoc liefert hier das gesetzte AP_SYST_EB-Bit (AON APB_EB1) */
@@ -621,6 +1017,68 @@ out_pm:
 
 /* ------------------------------------------------------------------ */
 
+static void redmi_vsp_schutz(struct redmi_vsp *vsp)
+{
+	struct iommu_domain *dom = iommu_get_domain_for_dev(vsp->dev);
+	unsigned int n = schutz_mib * (SZ_1M / PAGE_SIZE), i;
+	struct scatterlist *sg;
+	dma_addr_t anfang;
+	int ret;
+
+	if (!schutz_mib || !dom)
+		return;
+	/* Abbilden schreibt das IOMMU-Update-Register: nur mit Strom und Takt */
+	if (pm_runtime_resume_and_get(vsp->dev)) {
+		dev_warn(vsp->dev, "Schutzzone: VSP laesst sich nicht einschalten\n");
+		return;
+	}
+	vsp->schutz_seite = alloc_page(GFP_KERNEL | __GFP_ZERO | GFP_DMA32);
+	if (!vsp->schutz_seite) {
+		pm_runtime_put(vsp->dev);
+		return;
+	}
+	if (sg_alloc_table(&vsp->schutz_sgt, n, GFP_KERNEL))
+		goto weg_seite;
+	for_each_sgtable_sg(&vsp->schutz_sgt, sg, i)
+		sg_set_page(sg, vsp->schutz_seite, PAGE_SIZE, 0);
+	ret = dma_map_sgtable(vsp->dev, &vsp->schutz_sgt, DMA_BIDIRECTIONAL,
+			      DMA_ATTR_SKIP_CPU_SYNC);
+	if (ret) {
+		dev_warn(vsp->dev, "Schutzzone: Abbilden fehlgeschlagen (%d)\n", ret);
+		goto weg_tabelle;
+	}
+	vsp->schutz_an = true;
+	pm_runtime_put(vsp->dev);
+	anfang = sg_dma_address(vsp->schutz_sgt.sgl);
+	if (anfang + (u64)schutz_mib * SZ_1M - 1 == dom->geometry.aperture_end)
+		dev_info(vsp->dev, "Schutzzone: IOVA %pad..0x%llx (%u MiB, eine Nullseite)\n",
+			 &anfang, (u64)dom->geometry.aperture_end, schutz_mib);
+	else
+		dev_warn(vsp->dev, "Schutzzone liegt NICHT am Fensterende: IOVA %pad, Fensterende 0x%llx\n",
+			 &anfang, (u64)dom->geometry.aperture_end);
+	return;
+
+weg_tabelle:
+	sg_free_table(&vsp->schutz_sgt);
+weg_seite:
+	__free_page(vsp->schutz_seite);
+	vsp->schutz_seite = NULL;
+	pm_runtime_put(vsp->dev);
+}
+
+static void redmi_vsp_schutz_weg(struct redmi_vsp *vsp)
+{
+	if (vsp->schutz_an && !pm_runtime_resume_and_get(vsp->dev)) {
+		dma_unmap_sgtable(vsp->dev, &vsp->schutz_sgt, DMA_BIDIRECTIONAL,
+				  DMA_ATTR_SKIP_CPU_SYNC);
+		pm_runtime_put_sync(vsp->dev);
+	}
+	if (vsp->schutz_seite) {
+		sg_free_table(&vsp->schutz_sgt);
+		__free_page(vsp->schutz_seite);
+	}
+}
+
 static int redmi_vsp_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -679,10 +1137,14 @@ static int redmi_vsp_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	redmi_vsp_schutz(vsp);	/* vor jeder anderen Abbildung, damit sie oben landet */
+
 	if (selbsttest) {
 		ret = redmi_vsp_selbsttest(vsp);
-		if (ret)
+		if (ret) {
+			redmi_vsp_schutz_weg(vsp);
 			return ret;
+		}
 	}
 
 	vsp->misc.minor = MISC_DYNAMIC_MINOR;
@@ -690,8 +1152,10 @@ static int redmi_vsp_probe(struct platform_device *pdev)
 	vsp->misc.fops = &redmi_vsp_fops;
 	vsp->misc.parent = dev;
 	ret = misc_register(&vsp->misc);
-	if (ret)
+	if (ret) {
+		redmi_vsp_schutz_weg(vsp);
 		return dev_err_probe(dev, ret, "/dev/sprd_vsp\n");
+	}
 
 	dev_info(dev, "bereit: /dev/sprd_vsp (VSP-Version %d)\n", VSP_VERSION_SHARKL6);
 	return 0;
@@ -702,6 +1166,7 @@ static void redmi_vsp_remove(struct platform_device *pdev)
 	struct redmi_vsp *vsp = platform_get_drvdata(pdev);
 
 	misc_deregister(&vsp->misc);
+	redmi_vsp_schutz_weg(vsp);
 }
 
 static const struct of_device_id redmi_vsp_of_match[] = {
