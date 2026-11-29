@@ -38,12 +38,20 @@ kal_setzen() {
     [ $# -eq 3 ] || return 1
     echo "$1" > $d/in_accel_x_calibbias && echo "$2" > $d/in_accel_y_calibbias && echo "$3" > $d/in_accel_z_calibbias
 }
-# messen: Mittel aus 10 Werten, Ausgabe "x y z" in m/s^2
+# lies <Datei>: Wert lesen, bei Fehler (Sensor startet gerade) bis zu 5 Versuche
+lies() {
+    for t in 1 2 3 4 5; do
+        v=$(cat "$1" 2>/dev/null) && [ -n "$v" ] && { echo "$v"; return 0; }
+        sleep 1
+    done
+    return 1
+}
+# messen: Mittel aus 10 Werten, Ausgabe "x y z" in m/s^2; Rueckgabe 1, wenn kein Wert kam
 messen() {
     d=$(accel_dir); sx=0; sy=0; sz=0
-    cat $d/in_accel_x_raw >/dev/null 2>&1    # schaltet den Sensor ein, falls er aus war
     for i in 1 2 3 4 5 6 7 8 9 10; do
-        sx=$((sx + $(cat $d/in_accel_x_raw))); sy=$((sy + $(cat $d/in_accel_y_raw))); sz=$((sz + $(cat $d/in_accel_z_raw)))
+        x=$(lies $d/in_accel_x_raw) && y=$(lies $d/in_accel_y_raw) && z=$(lies $d/in_accel_z_raw) || return 1
+        sx=$((sx + x)); sy=$((sy + y)); sz=$((sz + z))
         sleep 0.3
     done
     awk -v a=$sx -v b=$sy -v c=$sz 'BEGIN { printf "%.4f %.4f %.4f", a/2560, b/2560, c/2560 }'
@@ -130,12 +138,17 @@ kalibrieren)
     echo "Sechs Lagen, jeweils ruhig hinlegen oder an etwas Senkrechtes stellen, dann Enter."
     echo "Eine ebene, harte Unterlage; die Lagen 3 bis 6 moeglichst senkrecht."
     kal_setzen "0 0 0" || { echo "FEHLER: Kalibrierung nicht zurueckgesetzt"; exit 1; }
+    # Sensor waehrend der Messung eingeschaltet lassen (sonst schaltet er sich nach 3 s ohne Lesen ab)
+    NL=/sys/module/sprd_shub/parameters/nachlauf_s
+    nl_alt=$(cat $NL 2>/dev/null); [ -n "$nl_alt" ] && echo 600 > $NL
+    zurueck() { [ -n "$nl_alt" ] && echo $nl_alt > $NL; k=$(kal_wert); [ -n "$k" ] && kal_setzen "$k"; }
     sleep 1
     w=""
     for lage in "1 flach, Bildschirm OBEN" "2 flach, Bildschirm AUF DEM TISCH" "3 aufrecht auf der UNTERKANTE" \
                 "4 kopfueber auf der OBERKANTE" "5 auf der LINKEN Laengskante" "6 auf der RECHTEN Laengskante"; do
         printf '%s - dann Enter ' "$lage"; read x
-        v=$(messen); echo "   x y z = $v"; w="$w $v"
+        v=$(messen) || { echo "FEHLER: keine Messwerte vom Sensor - abgebrochen, nichts gespeichert"; zurueck; exit 1; }
+        echo "   x y z = $v"; w="$w $v"
     done
     erg=$(echo $w | awk '{ xo = ($13 + $16) / 2; yo = ($8 + $11) / 2; zo = ($3 + $6) / 2
         xg = ($13 - $16) / 2; if (xg < 0) xg = -xg; yg = ($8 - $11) / 2; zg = ($3 - $6) / 2
@@ -145,16 +158,17 @@ kalibrieren)
     echo "Verstaerkung x=$4 y=$5 z=$6 (soll etwa 9.81; deutlich anders = Lage war nicht richtig)"
     if ! awk -v a=$4 -v b=$5 -v c=$6 'BEGIN { exit !(a > 9.3 && a < 10.3 && b > 9.3 && b < 10.3 && c > 9.3 && c < 10.3) }'; then
         echo "Die Messung sieht falsch aus - nichts gespeichert, alte Kalibrierung wieder gesetzt."
-        k=$(kal_wert); [ -n "$k" ] && kal_setzen "$k"; exit 1
+        zurueck; exit 1
     fi
     printf 'In %s speichern und setzen? [j/N] ' "$CONF"; read x
     if [ "$x" = j ] || [ "$x" = J ]; then
         mkdir -p /etc/redmi
         if [ -f $CONF ] && grep -q '^BESCHLEUNIGUNG_KAL=' $CONF; then sed -i "s/^BESCHLEUNIGUNG_KAL=.*/BESCHLEUNIGUNG_KAL=\"$1 $2 $3\"/" $CONF
         else echo "BESCHLEUNIGUNG_KAL=\"$1 $2 $3\"" >> $CONF; fi
+        [ -n "$nl_alt" ] && echo $nl_alt > $NL
         kal_setzen "$1 $2 $3" && log "Kalibrierung gespeichert und gesetzt: $1 $2 $3"
     else
-        k=$(kal_wert); [ -n "$k" ] && kal_setzen "$k"; echo "nicht gespeichert"
+        zurueck; echo "nicht gespeichert"
     fi ;;
 *)
     echo "Aufruf: redmi-sensorhub.sh an|aus|status|kalibrieren"; exit 2 ;;
