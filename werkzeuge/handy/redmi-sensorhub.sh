@@ -50,22 +50,30 @@ starten)
     fi
     mkdir -p "$(dirname $MARKE)" && date '+%d.%m. %H:%M:%S' > $MARKE && sync
 
-    for m in $TRUSTY; do modprobe $m || fehler "modprobe $m"; sleep 1; done
-    warte 10 test -e /dev/trusty-ipc-dev0 || fehler "/dev/trusty-ipc-dev0 kam nicht"
-    warte 20 test -e /dev/disk/by-partlabel/pm_sys_a || fehler "Partition pm_sys_a fehlt"
+    # Laeuft der M4 schon (zweiter Aufruf), nicht noch einmal UNLOCK_DDR schicken: das haelt ihn an.
+    if pmsys_laeuft && python3 $KBC laeuft; then
+        log "M4 laeuft schon - nur noch die Sensoren"
+    else
+        for m in $TRUSTY; do modprobe $m || fehler "modprobe $m"; sleep 1; done
+        warte 10 test -e /dev/trusty-ipc-dev0 || fehler "/dev/trusty-ipc-dev0 kam nicht"
+        warte 20 test -e /dev/disk/by-partlabel/pm_sys_a || fehler "Partition pm_sys_a fehlt"
 
-    timeout 30 python3 $KBC ddr >/dev/null || fehler "UNLOCK_DDR"
-    log "UNLOCK_DDR ok"
+        timeout 30 python3 $KBC ddr >/dev/null || fehler "UNLOCK_DDR"
+        log "UNLOCK_DDR ok"
 
-    modprobe sprd_pmsys || fehler "modprobe sprd_pmsys"
-    warte 15 pmsys_laeuft || fehler "sprd_pmsys hat nicht geladen"
-    log "Startcode und pm_sys geladen"
+        modprobe sprd_pmsys || fehler "modprobe sprd_pmsys"
+        warte 15 pmsys_laeuft || fehler "sprd_pmsys hat nicht geladen"
+        log "Startcode und pm_sys geladen"
 
-    timeout 30 python3 $KBC pruefen >/dev/null || fehler "VERIFY_ALL"
-    warte 5 python3 $KBC laeuft || fehler "M4 bleibt im Reset"
-    log "VERIFY_ALL ok, M4 laeuft"
+        timeout 30 python3 $KBC pruefen >/dev/null || fehler "VERIFY_ALL"
+        warte 5 python3 $KBC laeuft || fehler "M4 bleibt im Reset"
+        log "VERIFY_ALL ok, M4 laeuft"
+    fi
 
     modprobe sprd_shub || fehler "modprobe sprd_shub"
+    # Die Sensor-Module laedt udev, sobald der Hub seine Liste geschickt hat; zur Sicherheit auch hier.
+    warte 10 grep -qs '^sprd-shub-proximity$\|^sprd-shub-accel$' /sys/bus/iio/devices/iio:device*/name
+    modprobe sprd_shub_accel 2>/dev/null; modprobe sprd_shub_magn 2>/dev/null
     warte 20 accel_da || fehler "Sensoren kamen nicht (Board-ID? siehe dmesg)"
     rm -f $MARKE
     log "fertig: $(cat /sys/bus/iio/devices/iio:device*/name | grep '^sprd-shub' | tr '\n' ' ')" ;;
@@ -76,7 +84,7 @@ aus)
 status)
     echo "Schalter: $(schalter)"
     echo "Dienst:   $(systemctl is-active redmi-sensorhub.service)"
-    [ -e $MARKE ] && echo "Marke:    $MARKE ($(cat $MARKE)) - Start gesperrt"
+    [ -e $MARKE ] && echo "Marke:    $(cat $MARKE) - Start laeuft gerade oder blieb haengen (dann gesperrt bis 'an')"
     if pmsys_laeuft && python3 $KBC laeuft; then echo "M4:       laeuft"; else echo "M4:       aus"; fi
     echo "Sensoren: $(cat /sys/bus/iio/devices/iio:device*/name 2>/dev/null | grep '^sprd-shub' | tr '\n' ' ')" ;;
 *)
