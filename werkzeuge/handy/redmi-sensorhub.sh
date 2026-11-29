@@ -90,13 +90,25 @@ starten)
         timeout 30 python3 $KBC pruefen >/dev/null || fehler "VERIFY_ALL"
         warte 5 python3 $KBC laeuft || fehler "M4 bleibt im Reset"
         log "VERIFY_ALL ok, M4 laeuft"
+        # Die Firmware braucht nach dem Start etwas Zeit fuer ihre Kanaele. Ohne Pause lief das erste
+        # Senden von sprd_shub nach 15 s in eine Zeitueberschreitung (-110, 29.11.).
+        sleep 3
     fi
 
-    modprobe sprd_shub || fehler "modprobe sprd_shub"
-    # Die Sensor-Module laedt udev, sobald der Hub seine Liste geschickt hat; zur Sicherheit auch hier.
-    warte 10 grep -qs '^sprd-shub-proximity$\|^sprd-shub-accel$' /sys/bus/iio/devices/iio:device*/name
-    modprobe sprd_shub_accel 2>/dev/null; modprobe sprd_shub_magn 2>/dev/null
-    warte 20 accel_da || fehler "Sensoren kamen nicht (Board-ID? siehe dmesg)"
+    # Zwei Anlaeufe: scheitert sprd_shub beim ersten Senden, nach einer Pause neu laden.
+    for versuch in 1 2; do
+        modprobe sprd_shub || fehler "modprobe sprd_shub"
+        # Die Sensor-Module laedt udev, sobald der Hub seine Liste geschickt hat; zur Sicherheit auch hier.
+        if warte 25 grep -qs '^sprd-shub-proximity$\|^sprd-shub-accel$' /sys/bus/iio/devices/iio:device*/name; then
+            modprobe sprd_shub_accel 2>/dev/null; modprobe sprd_shub_magn 2>/dev/null
+            break
+        fi
+        [ $versuch = 2 ] && fehler "Sensoren kamen nicht (Board-ID? siehe dmesg)"
+        log "keine Sensorliste - zweiter Anlauf"
+        rmmod sprd_shub_magn sprd_shub_accel sprd_shub 2>/dev/null
+        sleep 5
+    done
+    warte 20 accel_da || fehler "Beschleunigungssensor kam nicht"
     rm -f $MARKE
     k=$(kal_wert)
     if [ -n "$k" ]; then kal_setzen "$k" && log "Kalibrierung gesetzt: $k" || log "FEHLER: Kalibrierung \"$k\" nicht gesetzt"; fi
