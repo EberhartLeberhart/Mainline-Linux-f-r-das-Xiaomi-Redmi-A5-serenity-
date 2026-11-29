@@ -1,0 +1,13 @@
+[Unit]
+Description=Redmi A5: Sensorhub (PMSYS) ueber trusty starten (Schalter in /etc/redmi/sensorhub.conf)
+After=local-fs.target systemd-udevd.service systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecCondition=/usr/local/sbin/redmi-sensorhub.sh pruefen
+ExecStart=/usr/local/sbin/redmi-sensorhub.sh starten
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

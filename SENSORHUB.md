@@ -298,10 +298,18 @@ in den Hub; das machen wir noch nicht. Für die Lage-Erkennung reicht es.
 `iio-sensor-proxy` 3.5 (Ubuntu 24.04, braucht `polkitd`), `monitor-sensor` beim Drehen:
 `normal` → `right-up` → `bottom-up` → `left-up` → `normal` ✅
 
+### Automatischer Start (29.11.)
+
+`werkzeuge/handy/redmi-sensorhub.sh` mit `redmi-sensorhub.service` macht den Ablauf oben beim Hochfahren
+und prüft jeden Schritt (trusty-Gerät da, Antwort von `UNLOCK_DDR` und `VERIFY_ALL`, remoteproc
+„running“, Startbit gelöst, Beschleunigungssensor angelegt). Die Lade-Sperre
+(`/etc/modprobe.d/redmi-sensorhub.conf`) verhindert, dass `sprd_pmsys`, `sprd_shub` oder die
+trusty-Module von selbst in falscher Reihenfolge laden. Schalter `/etc/redmi/sensorhub.conf`.
+Schutz: Bleibt das Handy beim Start hängen, überspringt der nächste Start den Sensorhub, bis
+`redmi-sensorhub.sh an` ihn freigibt (die Tests am 27.11. endeten einmal mit einem Aufhänger).
+
 ### Offen
 
-- Startablauf automatisch (trusty-Module → `UNLOCK_DDR` → `sprd_pmsys` → `VERIFY_ALL` → `sprd_shub`);
-  bisher von Hand.
 - Kalibrierdaten aus `prodnv` an den Hub (Befehle aus Xiaomis Treiber noch nicht ausgewertet).
 - Annäherung (`Virtual_Prox`): braucht vermutlich den Touch-Treiber ❓
 - Gelegentlich liefert die erste Einzelabfrage `EAGAIN`, wenn gleichzeitig ein anderer Leser den Sensor

@@ -22,7 +22,7 @@ unter `/usr/local/sbin/`, die Dienste unter `/etc/systemd/system/`, die Einstell
 | `misc_slot_b.py` | `misc_b.img` erzeugen: Bootloader startet Slot b, nach 7 Fehlversuchen wieder Slot a; mit `--ok` die 32 Bytes für `redmi-boot-ok.service` |
 | `pack.sh` | `boot_mainline.img` aus dem frisch gebauten Kernel packen und prüfen, ob wirklich der aktuelle Kernel drinsteckt |
 | `deploy.sh` | Kernel, vendor_boot und alle Module per SSH auf Slot b schreiben, Slot b aktiv schalten, neu starten |
-| `net.sh` | USB-Netz zum Handy einrichten (nach jedem Handy-Neustart) |
+| `net.sh` | USB-Netz zum Handy einrichten (nach jedem Handy-Neustart), Internet fürs Handy über den PC; wartet auf die Antwort des Handys. Geht auch als Starter auf dem Desktop („im Terminal ausführen“) |
 | `schlank.sh` | alle ARM64-Plattformen außer Unisoc abschalten (kleiner Kernel, passt in den Ladebereich des Bootloaders) |
 | `kernel_logo.py` | beliebiges Bild in ein Kernel-Startlogo umwandeln (die Ziege) |
 | `redmi_logo.py` | Startlogo des Bootloaders (`logo.bin`) aus- und einpacken |
@@ -41,6 +41,8 @@ unter `/usr/local/sbin/`, die Dienste unter `/etc/systemd/system/`, die Einstell
 | `redmi-taste.sh` + `.service` | Einschalttaste: kurz = Licht, mindestens 3 s halten = Herunterfahren |
 | `redmi-usb.sh` + `.service` | USB-Rolle automatisch wählen: PC → Gerät (USB-Netz), Hub mit Netzteil → Host. **Ab Patch 0047 überflüssig** (der Kernel schaltet die Rolle selbst) → Dienst abschalten |
 | `redmi-wlan.sh` + `.service` + `wlan.conf` | WLAN mit Schalter: beim Start an/aus nach `/etc/redmi/wlan.conf`, `redmi-wlan.sh an\|aus\|status`; Zugangsdaten in `/etc/redmi/wpa-wlan0.conf` (nie ins Repo) |
+| `redmi-sensorhub.sh` + `.service` + `sensorhub.conf` + `redmi-sensorhub-modprobe.conf` | Sensorhub (Beschleunigung, Kompass) beim Start in Androids Reihenfolge: trusty-Module → `UNLOCK_DDR` → `sprd_pmsys` → `VERIFY_ALL` → `sprd_shub`, jeder Schritt geprüft. Schalter `/etc/redmi/sensorhub.conf`, `redmi-sensorhub.sh an\|aus\|status`. Die Lade-Sperre kommt nach `/etc/modprobe.d/redmi-sensorhub.conf`, `kbc.py` nach `/usr/local/lib/redmi/`. Bleibt das Handy beim Start hängen, wird der nächste Start übersprungen, bis `an` ihn freigibt |
+| `kbc.py` | trusty-Dienst `kernelbootcp` (Sensorhub-Freigabe): `ddr`, `pruefen`, `zustand`, `laeuft`; nur das Sensorhub-Bit, nie das Modem |
 | `30-wlan0.network` | WLAN holt per DHCP eine Adresse (Metrik 600, USB-Netz bleibt bevorzugt) |
 | `redmi-usb-gadget.sh` + `.service` | USB-Gerät: Netz (NCM) + serielle Konsole (ACM), meldet jeden Schritt im Kernel-Log (05.11. ins Repo, läuft seit 27.09.) |
 | `10-usb0.network` | USB-Netz: Handy 192.168.7.2, PC 192.168.7.1 als Gateway (systemd-networkd, `/etc/systemd/network/`) |
