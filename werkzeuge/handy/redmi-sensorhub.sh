@@ -11,7 +11,10 @@
 #
 #   redmi-sensorhub.sh an       Schalter auf an (gibt auch einen gesperrten Start wieder frei)
 #   redmi-sensorhub.sh aus      Schalter auf aus (wirkt ab dem naechsten Start)
-#   redmi-sensorhub.sh status   Schalter, Dienst, M4, Sensoren
+#   redmi-sensorhub.sh status   Schalter, Dienst, M4, Sensoren, Kalibrierung
+#   redmi-sensorhub.sh kalibrieren
+#                               Beschleunigungssensor in sechs Lagen messen und den Versatz in
+#                               /etc/redmi/sensorhub.conf speichern (fragt vorher; braucht ein Terminal)
 #
 # Schutz gegen Aufhaenger: Vor dem Start wird eine Marke geschrieben und erst nach Erfolg
 # oder sauberem Fehler geloescht. Steht sie beim naechsten Hochfahren noch da (das Handy ist
@@ -26,6 +29,25 @@ TRUSTY="trusty trusty-irq trusty-log trusty-ipc trusty-virtio"   # ipc vor virti
 
 log() { echo "redmi-sensorhub: $*"; logger -t redmi-sensorhub "$*" 2>/dev/null; }
 schalter() { [ -f $CONF ] && . $CONF; echo "${SENSORHUB:-aus}"; }
+kal_wert() { [ -f $CONF ] && . $CONF; echo "$BESCHLEUNIGUNG_KAL"; }
+accel_dir() { for d in /sys/bus/iio/devices/iio:device*; do [ "$(cat $d/name 2>/dev/null)" = sprd-shub-accel ] && echo $d; done; }
+# kal_setzen "x y z": Versatz in m/s^2 an den Hub (er zieht ihn ab)
+kal_setzen() {
+    d=$(accel_dir); [ -n "$d" ] || return 1
+    set -- $1
+    [ $# -eq 3 ] || return 1
+    echo "$1" > $d/in_accel_x_calibbias && echo "$2" > $d/in_accel_y_calibbias && echo "$3" > $d/in_accel_z_calibbias
+}
+# messen: Mittel aus 10 Werten, Ausgabe "x y z" in m/s^2
+messen() {
+    d=$(accel_dir); sx=0; sy=0; sz=0
+    cat $d/in_accel_x_raw >/dev/null 2>&1    # schaltet den Sensor ein, falls er aus war
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        sx=$((sx + $(cat $d/in_accel_x_raw))); sy=$((sy + $(cat $d/in_accel_y_raw))); sz=$((sz + $(cat $d/in_accel_z_raw)))
+        sleep 0.3
+    done
+    awk -v a=$sx -v b=$sy -v c=$sz 'BEGIN { printf "%.4f %.4f %.4f", a/2560, b/2560, c/2560 }'
+}
 setzen() {
     mkdir -p /etc/redmi
     if [ -f $CONF ] && grep -q '^SENSORHUB=' $CONF; then sed -i "s/^SENSORHUB=.*/SENSORHUB=$1/" $CONF
@@ -76,6 +98,8 @@ starten)
     modprobe sprd_shub_accel 2>/dev/null; modprobe sprd_shub_magn 2>/dev/null
     warte 20 accel_da || fehler "Sensoren kamen nicht (Board-ID? siehe dmesg)"
     rm -f $MARKE
+    k=$(kal_wert)
+    if [ -n "$k" ]; then kal_setzen "$k" && log "Kalibrierung gesetzt: $k" || log "FEHLER: Kalibrierung \"$k\" nicht gesetzt"; fi
     log "fertig: $(cat /sys/bus/iio/devices/iio:device*/name | grep '^sprd-shub' | tr '\n' ' ')" ;;
 an)
     setzen an; rm -f $MARKE; log "an (wirkt beim naechsten Start; jetzt: systemctl start redmi-sensorhub)" ;;
@@ -86,7 +110,40 @@ status)
     echo "Dienst:   $(systemctl is-active redmi-sensorhub.service)"
     [ -e $MARKE ] && echo "Marke:    $(cat $MARKE) - Start laeuft gerade oder blieb haengen (dann gesperrt bis 'an')"
     if pmsys_laeuft && python3 $KBC laeuft; then echo "M4:       laeuft"; else echo "M4:       aus"; fi
-    echo "Sensoren: $(cat /sys/bus/iio/devices/iio:device*/name 2>/dev/null | grep '^sprd-shub' | tr '\n' ' ')" ;;
+    echo "Sensoren: $(cat /sys/bus/iio/devices/iio:device*/name 2>/dev/null | grep '^sprd-shub' | tr '\n' ' ')"
+    d=$(accel_dir); [ -n "$d" ] && echo "Kalibrierung: $(cat $d/in_accel_x_calibbias) $(cat $d/in_accel_y_calibbias) $(cat $d/in_accel_z_calibbias) m/s^2 (Datei: \"$(kal_wert)\")" ;;
+kalibrieren)
+    [ -t 0 ] || { echo "braucht ein Terminal (ssh -t)"; exit 2; }
+    [ -n "$(accel_dir)" ] || { echo "kein Beschleunigungssensor - erst: systemctl start redmi-sensorhub"; exit 1; }
+    echo "Sechs Lagen, jeweils ruhig hinlegen oder an etwas Senkrechtes stellen, dann Enter."
+    echo "Eine ebene, harte Unterlage; die Lagen 3 bis 6 moeglichst senkrecht."
+    kal_setzen "0 0 0" || { echo "FEHLER: Kalibrierung nicht zurueckgesetzt"; exit 1; }
+    sleep 1
+    w=""
+    for lage in "1 flach, Bildschirm OBEN" "2 flach, Bildschirm AUF DEM TISCH" "3 aufrecht auf der UNTERKANTE" \
+                "4 kopfueber auf der OBERKANTE" "5 auf der LINKEN Laengskante" "6 auf der RECHTEN Laengskante"; do
+        printf '%s - dann Enter ' "$lage"; read x
+        v=$(messen); echo "   x y z = $v"; w="$w $v"
+    done
+    erg=$(echo $w | awk '{ xo = ($13 + $16) / 2; yo = ($8 + $11) / 2; zo = ($3 + $6) / 2
+        xg = ($13 - $16) / 2; if (xg < 0) xg = -xg; yg = ($8 - $11) / 2; zg = ($3 - $6) / 2
+        printf "%.4f %.4f %.4f %.3f %.3f %.3f", xo, yo, zo, xg, yg, zg }')
+    set -- $erg
+    echo "Versatz      x=$1 y=$2 z=$3 m/s^2"
+    echo "Verstaerkung x=$4 y=$5 z=$6 (soll etwa 9.81; deutlich anders = Lage war nicht richtig)"
+    if ! awk -v a=$4 -v b=$5 -v c=$6 'BEGIN { exit !(a > 9.3 && a < 10.3 && b > 9.3 && b < 10.3 && c > 9.3 && c < 10.3) }'; then
+        echo "Die Messung sieht falsch aus - nichts gespeichert, alte Kalibrierung wieder gesetzt."
+        k=$(kal_wert); [ -n "$k" ] && kal_setzen "$k"; exit 1
+    fi
+    printf 'In %s speichern und setzen? [j/N] ' "$CONF"; read x
+    if [ "$x" = j ] || [ "$x" = J ]; then
+        mkdir -p /etc/redmi
+        if [ -f $CONF ] && grep -q '^BESCHLEUNIGUNG_KAL=' $CONF; then sed -i "s/^BESCHLEUNIGUNG_KAL=.*/BESCHLEUNIGUNG_KAL=\"$1 $2 $3\"/" $CONF
+        else echo "BESCHLEUNIGUNG_KAL=\"$1 $2 $3\"" >> $CONF; fi
+        kal_setzen "$1 $2 $3" && log "Kalibrierung gespeichert und gesetzt: $1 $2 $3"
+    else
+        k=$(kal_wert); [ -n "$k" ] && kal_setzen "$k"; echo "nicht gespeichert"
+    fi ;;
 *)
-    echo "Aufruf: redmi-sensorhub.sh an|aus|status"; exit 2 ;;
+    echo "Aufruf: redmi-sensorhub.sh an|aus|status|kalibrieren"; exit 2 ;;
 esac

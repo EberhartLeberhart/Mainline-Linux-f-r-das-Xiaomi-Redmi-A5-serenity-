@@ -308,9 +308,31 @@ trusty-Module von selbst in falscher Reihenfolge laden. Schalter `/etc/redmi/sen
 Schutz: Bleibt das Handy beim Start hängen, überspringt der nächste Start den Sensorhub, bis
 `redmi-sensorhub.sh an` ihn freigibt (die Tests am 27.11. endeten einmal mit einem Aufhänger).
 
+### Kalibrierung (29.11., Patch 0068)
+
+Android legt die Werkskalibrierung in `prodnv` ab (`productinfo/sensor_calibration_data/acc`, 30 Bytes;
+für den Kompass keine Datei). Xiaomis Kerneltreiber schickt sie mit **`0xc2`** an den Sensor selbst
+(Absender = Handle, nicht 100 + Handle), 30 Bytes. Der Hub zieht die ersten drei Werte (s32, 1/10 000 m/s²)
+von x, y, z ab – nachgemessen: Datei −689/−1548/+1913 → Änderung +0,069/+0,155/−0,198 m/s².
+
+Sechs-Lagen-Messung (jede Achse nach oben und nach unten, Mittelwert = Versatz, halbe Differenz =
+Verstärkung; eine Schräglage der Unterlage hebt sich im Mittelwert auf):
+
+| | x | y | z |
+|---|---|---|---|
+| Versatz ohne Kalibrierung | +0,028 | +0,098 | **−0,469** |
+| Verstärkung | 9,821 | 9,826 | 9,827 |
+
+Die **Werkskalibrierung verschlechtert z** (Versatz −0,47 → −0,66), sie wird darum nicht benutzt. Mit den
+eigenen Werten: Bildschirm oben/unten **+9,826…9,831 / −9,823…−9,829**, Betrag 9,824…9,832 (vier
+Durchgänge). Patch 0068 schickt `in_accel_*_calibbias` im Format der Firmware (vorher 128 Bytes an
+100 + Handle, Nachkommastellen gingen beim Schreiben verloren). `redmi-sensorhub.sh kalibrieren` führt
+die Messung geführt durch und speichert den Versatz in `/etc/redmi/sensorhub.conf`
+(`BESCHLEUNIGUNG_KAL`), das Startskript setzt ihn bei jedem Start. `prodnv` wird nur gelesen.
+
 ### Offen
 
-- Kalibrierdaten aus `prodnv` an den Hub (Befehle aus Xiaomis Treiber noch nicht ausgewertet).
+- Kompass kalibrieren (fester Versatz durch Magnete im Gehäuse; Android rechnet ihn im Betrieb heraus).
 - Annäherung (`Virtual_Prox`): braucht vermutlich den Touch-Treiber ❓
 - Gelegentlich liefert die erste Einzelabfrage `EAGAIN`, wenn gleichzeitig ein anderer Leser den Sensor
   einschaltet ❓
