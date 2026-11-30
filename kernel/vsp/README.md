@@ -83,8 +83,8 @@ Android-NDK:
 scp vsp_h264test root@192.168.7.2:/srv/vsp-android/test/
 ```
 
-Schalter: `VSP_HEAP=/dev/dma_heap/<name>`, `VSP_NACHLAUF=0` (keine eigene Endmarke), `VSP_ENDE=nal|puffer|0`
-(Eingabefeld 196). Die Bibliothek selbst und die Chroot bleiben privat.
+Schalter: `VSP_HEAP=/dev/dma_heap/<name>`, `VSP_NACHLAUF=0` (keine eigene Endmarke), `VSP_ENDE=puffer|nal|0`
+(Eingabefeld 196, Standard `puffer`). Ergebnis 30.11.: 10/10 Bilder bitgleich mit dem Software-Decoder. Die Bibliothek selbst und die Chroot bleiben privat.
 
 ## Hinweis
 
