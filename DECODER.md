@@ -1,4 +1,4 @@
-# Video-Decoder (VSP) – Stand 29.11.2026
+# Video-Decoder (VSP) – Stand 30.11.2026
 
 Der UMS9230 hat einen eigenen Video-Block („VSP“, Video Signal Processor) für H.264, HEVC und weitere
 Formate. Unter Linux gibt es dafür bisher keinen Treiber: Firefox dekodiert jedes Video mit der CPU,
@@ -302,6 +302,25 @@ Bereich verschieben (innerhalb/außerhalb des DMC-MPU-Fensters `0x80002000`–`0
 **Nächster Schritt:** Registervergleich mit dem Tester (regmap-Abzüge unter Android während ein Video
 läuft, dieselben Blöcke bei uns) – Anfrage gestellt.
 
+## 30.11.: Erste Bilder vom Hardware-Decoder – bitgenau ✅
+
+![Bild 5 aus test.h264, dekodiert vom VSP unter Mainline-Linux](bilder/vsp-erstes-hardware-bild.png)
+
+**Der VSP dekodiert unter Mainline-Linux:** `test.h264` (176×144, Baseline, 13 NAL-Einheiten) über Unisocs
+Bibliothek in der Chroot, mit unserem Treiber `/dev/sprd_vsp` – **10 von 10 Bildern, jedes bitgleich mit dem
+Software-Decoder** (`aus_hw` = `aus_sw`, md5). Kein Hänger, kein Bus-Fehler. Zwei Dinge fehlten nach den
+Abhilfen vom 29.11. noch, beide im Testprogramm `kernel/vsp/vsp_h264test.c`:
+
+| Schritt | Fehler vorher | Abhilfe |
+|---|---|---|
+| Kopfdaten bitweise lesen (`read_bits` wartet auf BSM+0x20 Bit 0 „Daten bereit“) | `read_bits … error_flag 8` mit Ende = NAL + 4 | Feld 196 = Größe des Strompuffers (`VSP_ENDE=puffer`, jetzt Standard). Danach SPS/PPS/SEI `Decode 0`, `GetInfo`: Profil 66, 176×144 |
+| Bild anlegen (`H264Dec_init_picture`) | `VSP_mbinfoMemCb is NULL`, `error_flag 2` | Rückruf an Stelle 40 der Handle-Struktur: (Benutzerdaten, Größe, Zeiger auf IOVA) → Puffer anlegen, IOVA eintragen, ≥ 0. Je Bild 8944 Bytes |
+
+Damit ist auch belegt, was im Treiber steckt (Schutzzone, Cache-Abgleich) und was im Testprogramm (Endmarke vor
+dem Abgleich, Feld 196, Makroblock-Rückruf). **Nächster Schritt:** einen vollständigen Bilddurchlauf
+mitschneiden – welche Register die Bibliothek für ein ganzes Bild schreibt. Das ist die Grundlage für den
+eigenen, offenen V4L2-Treiber (Etappe 6).
+
 ## 28./29.11.: Die drei Ursachen des Hängers (Handy 2, Kernel `7.1.0-rc1-g3815c63dc8c1`)
 
 **Ergebnis:** Der VSP ist nicht gesperrt und nicht defekt. Lesen über die IOMMU, die Startcode-Suche der
@@ -416,7 +435,7 @@ daraus später einen eigenen, offenen V4L2-Treiber bauen.
 | 1. Den Chip fragen | ✅ | Stromdomäne, Takte, Registerzugriff (22.11., siehe oben) |
 | 2. IOMMU | ✅ | Bauart VAU, mainline `sprd-iommu` übernimmt sie; Stromdomäne `ap_vsp` (Patches 0060–0062), IOMMU-Knoten (0063), 22.11. |
 | 3. Treiber | ✅ | 3a Knoten (Patch 0064), Strom über Runtime-PM, Takte, IOMMU-Abbildung; 3b Reset (Patch 0065, bewiesen), Interrupt; 3c `/dev/sprd_vsp` mit Unisocs Schnittstelle, Puffer per dma-buf (Patch 0066) – alles 23.11. |
-| 4. Bibliothek laden | 🟡 | Chroot läuft, Software-Bibliothek 10/10 bitgenau; Hardware: drei Ursachen des Hängers gefunden (29.11., siehe oben) – zwei behoben/umgangen, Abhilfe für die dritte (Feld 196) noch zu bauen |
+| 4. Bibliothek laden | ✅ | 30.11.: **Hardware 10/10 Bilder bitgenau** wie die Software-Bibliothek (siehe oben); Ursachen und Abhilfen 28.–30.11. |
 | 5. Mitschreiben | 🟡 | Mitschnitt und Schnellmitschnitt im Treiber (29.11.); vollständiger Bilddurchlauf steht aus |
 | 6. Eigener Treiber | ❌ | V4L2-stateless-Treiber, erst H.264; Anbindung an GStreamer/FFmpeg ❓ |
 

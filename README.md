@@ -871,7 +871,8 @@ slim `ARCH_SPRD`-only configuration ([`kernel/redmi_a5_defconfig`](kernel/redmi_
 
 **Not working yet**
 - ❌ Bluetooth, audio, camera, suspend
-- ❌ Vulkan on the GPU (Mesa's panvk does not support the Mali-G57 yet) and hardware video decoding (no driver)
+- ❌ Vulkan on the GPU (Mesa's panvk does not support the Mali-G57 yet)
+- 🟡 Hardware video decoding: since 30.11.2026 the VSP decodes H.264 bit-exactly through Unisoc's library in an Android chroot with our own kernel driver (research stage, no media player integration yet; see DECODER.md)
 - ⏸️ LTE: the modem firmware is unsigned, but the part that needs the TEE (trusty) is **deliberately on hold**
   until the legal situation is clear — see [MODEM.md](MODEM.md). Everything else is being prepared
   ([`kernel/modem-sipc/`](kernel/modem-sipc/))
