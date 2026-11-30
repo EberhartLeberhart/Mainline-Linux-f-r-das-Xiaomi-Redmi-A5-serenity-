@@ -359,10 +359,24 @@ von `test.h264`), danach rückt sie je Bild um eins weiter. Freie Plätze (und b
 Platzhalter im Zusatzspeicher der Bibliothek (`extmem_cb`, IOVA `0x2dcf0000`): Y `+0x120`, UV `+0x6420`,
 Makroblöcke `+0x95a0` – vermutlich ein Ersatzbild für fehlerhafte Ströme ❓.
 
-Damit kennen wir für ein Baseline-Bild: Größe, Makroblöcke, Slice-Länge, Ausgabebild, Makroblock-Puffer und die
-Referenzliste. **Noch offen:** die Slice-Kopf-Parameter (QP, Referenzanzahl, Filter u. a. – vermutlich in
-`+0x1100`–`+0x1134` und `+0x1200`–`+0x13fc`) und der Start eines Bildes (welcher Schreibzugriff den VSP
-loslaufen lässt).
+**Bildstart (Zerlegung von `H264DecDecode_NALU`, kurz vor `VSP_IRQ_MODE`):** Nach allen Bildparametern schreibt
+die Bibliothek für unseren Chip (Version 20) in dieser Reihenfolge:
+
+| Schritt | Register | Wert | Bedeutung |
+|---|---|---|---|
+| 1 | GLB `+0x08` (INT_CLR) | `0x7ff` | alle Interrupts löschen |
+| 2 | GLB `+0x04` (INT_MASK) | `0x31 \| 0x1004` = `0x1035` | Fehler-Maske `0x31` + „vsp_int_mask“ `0x1004` (Text im Protokoll der Bibliothek) |
+| 3 | IOMMU-Register aus der Versionstabelle | `0xff` | „mmu mask“ ❓ |
+| 4 | GLB `+0x38` | `0xffffffff` | im Mitschnitt bestätigt |
+| 5 | (`VSP_SCALER_CFG`, nur mit Skalierer) | | |
+| 6 | **GLB `+0x28`** | **1** | **Start** – vorher setzt die Bibliothek es auf 0 |
+| 7 | GLB `+0x30` | `0xa` | ❓ |
+| 8 | ioctl `VSP_COMPLETE` | | wartet auf den Interrupt |
+
+Damit kennen wir für ein Baseline-Bild: Größe, Makroblöcke, Slice-Länge, Ausgabebild, Makroblock-Puffer,
+Referenzliste und den Start. **Noch offen:** die Slice-Kopf-Parameter (QP, Filter, Referenzanzahl u. a. –
+vermutlich in `+0x1100`–`+0x1134` und `+0x1200`–`+0x13fc`). Plan: mehrere kleine Testvideos, die sich in genau
+einem Parameter unterscheiden, mitschneiden und die Register vergleichen.
 
 ## 28./29.11.: Die drei Ursachen des Hängers (Handy 2, Kernel `7.1.0-rc1-g3815c63dc8c1`)
 
