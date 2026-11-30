@@ -134,7 +134,14 @@ struct redmi_vsp_fh;
 #define MS_MMU_N	(0x100 / 4)
 #define MS_GLB_N	(0x438 / 4)
 static const u16 ms_bsm_off[] = { 0x00, 0x04, 0x08, 0x18, 0x1c };
-#define MS_N		(MS_MMU_N + MS_GLB_N + ARRAY_SIZE(ms_bsm_off))
+/*
+ * Referenzbild-Adressen (Zerlegung von H264DecDecode_NALU, 30.11.): je Eintrag i der Referenzliste
+ * schreibt die Bibliothek Y >> 4 nach 0x2400 + 4i, das zweite Feld des Bildeintrags >> 4 nach
+ * 0x2500 + 4i und den Makroblock-Puffer >> 4 nach 0x2600 + 4i (0x2600 liest sie auch selbst in
+ * printt_debug_register). Mitgelesen werden je 32 Eintraege.
+ */
+#define MS_REF_N	(3 * 32)
+#define MS_N		(MS_MMU_N + MS_GLB_N + ARRAY_SIZE(ms_bsm_off) + MS_REF_N)
 
 struct redmi_vsp {
 	struct device *dev;
@@ -578,7 +585,11 @@ static u32 ms_off(unsigned int i)
 		return i * 4;
 	if (i < MS_MMU_N + MS_GLB_N)
 		return GLB_BASE + (i - MS_MMU_N) * 4;
-	return 0x8000 + ms_bsm_off[i - MS_MMU_N - MS_GLB_N];
+	i -= MS_MMU_N + MS_GLB_N;
+	if (i < ARRAY_SIZE(ms_bsm_off))
+		return 0x8000 + ms_bsm_off[i];
+	i -= ARRAY_SIZE(ms_bsm_off);
+	return 0x2400 + (i / 32) * 0x100 + (i % 32) * 4;
 }
 
 static void ms_vergleich(struct redmi_vsp *vsp, bool erstmal)

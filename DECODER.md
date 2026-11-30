@@ -345,9 +345,24 @@ Werte für `test.h264` (176×144 = 11×9 Makroblöcke). Deutung aus den Zahlen, 
 | `+0x1180` | `009000b0` | Höhe 144, Breite 176 in Pixeln |
 | `+0x1200`–`+0x1284` | vor dem ersten Bild Zufallswerte, danach 0 bzw. `ffffffff` | Tabelle im internen Speicher ❓ |
 
-**Noch nicht gesehen:** die Adressen der Referenzbilder. Laut Zerlegung schreibt `H264DecDecode_NALU` sie in einer
-Schleife über die Referenzliste in einen weiteren Block (um GLB+`0x1480`–`0x1600`, Berechnung über Hilfsfunktionen,
-noch nicht sicher entschlüsselt ❓). Nächster Schritt: diesen Block gezielt mitlesen.
+**Referenzbilder (zweiter Mitschnitt, Block `0x2400`–`0x267c` dazu):** Laut Zerlegung schreibt
+`H264DecDecode_NALU` je Eintrag *i* der Referenzliste drei Adressen (je IOVA >> 4); der Mitschnitt bestätigt es:
+
+| Register | Inhalt | Beleg |
+|---|---|---|
+| `0x2400 + 4i` | Y-Ebene von Referenzbild *i* | beim 1. P-Bild steht in `0x2400` das I-Bild (`02ddc000` = dessen `+0x1088`) |
+| `0x2500 + 4i` | UV-Ebene von Referenzbild *i* | `02ddc630` = Y + 176×144 |
+| `0x2600 + 4i` | Makroblock-Puffer von Referenzbild *i* | `02dcec00` = dessen `+0x1090` |
+
+Die Liste steht **neuestes Bild zuerst** und wächst bis 3 Einträge (so viele Referenzbilder erlaubt das SPS
+von `test.h264`), danach rückt sie je Bild um eins weiter. Freie Plätze (und beim I-Bild alle 32) zeigen auf einen
+Platzhalter im Zusatzspeicher der Bibliothek (`extmem_cb`, IOVA `0x2dcf0000`): Y `+0x120`, UV `+0x6420`,
+Makroblöcke `+0x95a0` – vermutlich ein Ersatzbild für fehlerhafte Ströme ❓.
+
+Damit kennen wir für ein Baseline-Bild: Größe, Makroblöcke, Slice-Länge, Ausgabebild, Makroblock-Puffer und die
+Referenzliste. **Noch offen:** die Slice-Kopf-Parameter (QP, Referenzanzahl, Filter u. a. – vermutlich in
+`+0x1100`–`+0x1134` und `+0x1200`–`+0x13fc`) und der Start eines Bildes (welcher Schreibzugriff den VSP
+loslaufen lässt).
 
 ## 28./29.11.: Die drei Ursachen des Hängers (Handy 2, Kernel `7.1.0-rc1-g3815c63dc8c1`)
 
