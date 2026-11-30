@@ -375,8 +375,23 @@ die Bibliothek für unseren Chip (Version 20) in dieser Reihenfolge:
 
 Damit kennen wir für ein Baseline-Bild: Größe, Makroblöcke, Slice-Länge, Ausgabebild, Makroblock-Puffer,
 Referenzliste und den Start. **Noch offen:** die Slice-Kopf-Parameter (QP, Filter, Referenzanzahl u. a. –
-vermutlich in `+0x1100`–`+0x1134` und `+0x1200`–`+0x13fc`). Plan: mehrere kleine Testvideos, die sich in genau
-einem Parameter unterscheiden, mitschneiden und die Register vergleichen.
+vermutlich in `+0x1100`–`+0x1134` und `+0x1200`–`+0x13fc`).
+
+**Variantenmessung (30.11., `werkzeuge/handy/vsp-varianten.sh`):** fünf Testvideos (176×144, Baseline, je 10
+Bilder, mit FFmpeg/x264 erzeugt), die sich vom Grundvideo (QP 28, 3 Referenzen, Entblocken an) in genau einem
+Wert unterscheiden; je Video Software-Decoder als Maßstab und Hardware mit Mitschnitt, dann Register verglichen:
+
+| Unterschied | Register | Befund |
+|---|---|---|
+| 1 statt 3 Referenzbilder | `+0x104c` | `001f83de` statt `003f8bde` → Bits 20–21 = Zahl der Referenzen ✅ |
+| Entblocken aus | `+0x1048` | `00081000` statt `00001000` → Bit 19 = Entblocken aus ✅; dazu `+0x13f4` = 0 statt `8a8aa26a` (Filtertabelle ❓) |
+| QP 20 / 36 statt 28 | – | **kein** mitgelesenes Register ändert sich |
+| je Bild | `+0x1050`–`+0x1058` | 2, 4, 6, … = Bildreihenfolge (POC) ✅ |
+
+Dass der QP in keinem Register auftaucht, passt zu `+0x1034`: Die Hardware bekommt die **ganze NAL-Einheit** ab
+dem Slice-Kopf (Länge = NAL − Startcode) – sie liest den Slice-Kopf offenbar selbst ❓. Für einen eigenen Treiber
+wäre das bequem. Grenze der Messung: Der Mitschnitt tastet alle ~0,1 ms ab, Werte, die innerhalb eines Bildes
+gesetzt und wieder gelöscht werden, sieht er nicht.
 
 ## 28./29.11.: Die drei Ursachen des Hängers (Handy 2, Kernel `7.1.0-rc1-g3815c63dc8c1`)
 
