@@ -48,7 +48,10 @@ struct vsp_handle {			/* wird von der Bibliothek beschrieben */
 	int (*bind_cb)(void *ud, void *kopf);	/* @16 Referenzbild festhalten */
 	int (*unbind_cb)(void *ud, void *kopf);	/* @24 Referenzbild freigeben */
 	int (*extmem_cb)(void *ud, unsigned long a, unsigned long b, unsigned long c); /* @32 */
-	uint8_t frei[88];		/* Reserve, falls neuere Felder folgen */
+	/* @40 Speicher fuer Makroblock-Daten je Bild ("VSP_mbinfoMemCb is NULL" in
+	 * H264Dec_init_picture): (userdata, Groesse, Zeiger auf IOVA) -> >= 0 ok */
+	int (*mbinfo_cb)(void *ud, unsigned int groesse, unsigned long *iova);
+	uint8_t frei[80];		/* Reserve, falls neuere Felder folgen */
 };
 
 struct vsp_puffer {			/* 40 Byte (H264DecMemInit: +0x28) */
@@ -247,6 +250,27 @@ static int cb_extmem(void *ud, unsigned long a, unsigned long b, unsigned long c
 	p[i].groesse = (uint32_t)n;
 	printf("  Zusatzspeicher: %zu Bytes, IOVA 0x%lx\n", n, extra.iova);
 	return H264DecMemInit(&handle, p) ? -1 : 0;
+}
+
+#define MAX_MBINFO	32
+static struct dmabuf mbinfo[MAX_MBINFO];
+static int anzahl_mbinfo;
+
+/* je Bild ein Puffer fuer die Makroblock-Daten; die Bibliothek bekommt die IOVA */
+static int cb_mbinfo(void *ud, unsigned int groesse, unsigned long *iova)
+{
+	struct dmabuf *d;
+
+	(void)ud;
+	if (!groesse || groesse > 64u << 20 || anzahl_mbinfo >= MAX_MBINFO || !iova)
+		return -1;
+	d = &mbinfo[anzahl_mbinfo];
+	if (dmabuf_neu(d, ((size_t)groesse + 4095) & ~(size_t)4095))
+		return -1;
+	anzahl_mbinfo++;
+	*iova = d->iova;
+	printf("mbinfo_cb: %u Bytes, IOVA 0x%lx (Nr. %d)\n", groesse, d->iova, anzahl_mbinfo);
+	return 0;
 }
 
 static struct bild *freies_bild(void)
@@ -455,6 +479,7 @@ int main(int argc, char **argv)
 	handle.bind_cb = cb_bind;
 	handle.unbind_cb = cb_unbind;
 	handle.extmem_cb = cb_extmem;
+	handle.mbinfo_cb = cb_mbinfo;
 
 	intern.groesse = 1 << 20;		/* wie Unisocs Huelle: 1 MiB */
 	intern.zeiger = calloc(1, intern.groesse);
@@ -522,15 +547,16 @@ int main(int argc, char **argv)
 		 * die Laenge fuer die Bitstrom-Einheit, (Wert - Versatz) | 0x80000000
 		 * (BSM+0x00, H264Dec_cfg_bsm). Mit 0 wird die Laenge der 2. Startcode-
 		 * Suche 0xfffffffc und die Einheit sucht ins Leere (Mitschnitt 29.11.).
-		 * VSP_ENDE=nal (Standard): NAL-Laenge + 4 (mit Endmarke),
-		 * VSP_ENDE=puffer: Groesse des Strompuffers, VSP_ENDE=0: wie bisher.
+		 * VSP_ENDE=puffer (Standard): Groesse des Strompuffers - mit "nal"
+		 * (NAL-Laenge + 4) scheitert das bitweise Lesen der Kopfdaten
+		 * (read_bits, Fehler 8; 30.11.); VSP_ENDE=0: wie anfangs.
 		 */
 		{
 			const char *e = getenv("VSP_ENDE");
-			uint32_t ende = (uint32_t)nal + 4;
+			uint32_t ende = (uint32_t)strom.groesse;
 
-			if (e && !strcmp(e, "puffer"))
-				ende = (uint32_t)strom.groesse;
+			if (e && !strcmp(e, "nal"))
+				ende = (uint32_t)nal + 4;
 			else if (e && !strcmp(e, "0"))
 				ende = 0;
 			memcpy((uint8_t *)&ein + 196, &ende, sizeof(ende));
