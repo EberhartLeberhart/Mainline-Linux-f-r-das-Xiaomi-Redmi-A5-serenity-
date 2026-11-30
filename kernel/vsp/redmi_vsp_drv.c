@@ -45,8 +45,10 @@ MODULE_PARM_DESC(selbsttest, "Beim Laden Reset, Interrupt und IOMMU pruefen (Eta
 
 /*
  * Mitschnitt (29.11.): Solange der VSP eingeschaltet ist, liest ein Thread alle ~0,1 ms die IOMMU-
- * (+0x0..0xff), globalen (+0x1000..0x11ff) und die bekannten BSM-Register (+0x8000..0x8008, 0x8018,
- * 0x801c) und meldet jede Aenderung mit Zeit seit ENABLE. Dazu jedes ioctl. So wird sichtbar, was die
+ * (+0x0..0xff), globalen (+0x1000..0x1434) und die bekannten BSM-Register (+0x8000..0x8008, 0x8018,
+ * 0x801c) und meldet jede Aenderung mit Zeit seit ENABLE. Die Grenze 0x1434 stammt aus der eigenen
+ * Registerausgabe der Bibliothek (print_debug_register_all liest IOMMU 0x0..0xa8 und 0x1000..0x1434),
+ * dort liegen auch die Bildparameter (0x1200..) und die Skalierungsmatrix (0x1400..); 30.11. Dazu jedes ioctl. So wird sichtbar, was die
  * Android-Bibliothek einstellt. Nur lesend; weitere BSM-Register werden nicht gelesen, weil ein
  * Lesezugriff dort Daten aus dem Puffer verbrauchen koennte.
  */
@@ -130,7 +132,7 @@ struct vsp_iommu_map_data {
 struct redmi_vsp_fh;
 
 #define MS_MMU_N	(0x100 / 4)
-#define MS_GLB_N	(0x200 / 4)
+#define MS_GLB_N	(0x438 / 4)
 static const u16 ms_bsm_off[] = { 0x00, 0x04, 0x08, 0x18, 0x1c };
 #define MS_N		(MS_MMU_N + MS_GLB_N + ARRAY_SIZE(ms_bsm_off))
 

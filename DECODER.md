@@ -321,6 +321,34 @@ dem Abgleich, Feld 196, Makroblock-Rückruf). **Nächster Schritt:** einen volls
 mitschneiden – welche Register die Bibliothek für ein ganzes Bild schreibt. Das ist die Grundlage für den
 eigenen, offenen V4L2-Treiber (Etappe 6).
 
+### Erster Bild-Mitschnitt (30.11., `mitschnitt=1`, GLB bis `0x1434`)
+
+Die Grenze `0x1434` stammt aus der Bibliothek selbst: `print_debug_register_all` liest IOMMU `0x0`–`0xa8` und
+GLB `0x1000`–`0x1434`. Der Mitschnitt tastet alle ~0,1 ms ab – er zeigt die Werte je Bild, nicht die genaue
+Reihenfolge. Das Dekodieren bleibt dabei bitgenau. Ablauf je Bild (ioctls): `RESET` (8) → `GET_IOVA` (11, der
+Makroblock-Puffer) → `COMPLETE` (7, wartet auf den Interrupt – das Bild selbst läuft also über den Interrupt,
+nicht über Abfragen) → `DISABLE` (4). Beim ersten Bild zusätzlich `GET_CODEC_COUNTER` (15).
+
+Werte für `test.h264` (176×144 = 11×9 Makroblöcke). Deutung aus den Zahlen, je Zeile ein Beleg; ❓ = Vermutung:
+
+| Register (GLB) | Wert | Deutung |
+|---|---|---|
+| `+0x1020` | `11000004` (I-Bild), `11010004` (P-Bild) | Bit 16 = P-Slice ❓, Rest Betriebsart |
+| `+0x1024` | `0000090b` | Makroblöcke: 9 Zeilen, 11 Spalten |
+| `+0x1034` | `a40`, `cf`, `8b`, … | Länge der Slice-Daten in Bytes ohne Startcode (NAL 3: 2627 − 3 = 2624 = `0xa40`; NAL 4: 211 − 4 = 207 = `0xcf`) – die Bibliothek schreibt hier BSM+0x38 hinein |
+| `+0x103c` | `…000063` | untere Bits = 99 = dekodierte Makroblöcke (11×9) ✅; oberes Byte ändert sich ❓ |
+| `+0x104c` | `000fffde` → `001f83de` → `002f87de` → `003f8bde` | wächst mit der Zahl der Referenzbilder (1, 2, 3, dann bleibt es) ❓ |
+| `+0x1050`–`+0x107c` | ab dem ersten P-Bild belegt | Referenzlisten-Verwaltung ❓ |
+| `+0x1088` / `+0x108c` | `02ddc000` / `02ddc630` | **Ausgabebild Y / UV, IOVA >> 4** (UV = Y + 176×144) – wechselt je Bild auf den nächsten Puffer |
+| `+0x1090` | `02dcec00` | **Makroblock-Puffer, IOVA >> 4** (= IOVA aus `mbinfo_cb`) |
+| `+0x1120` / `+0x1124` | `0f080a08` / `00080a20` | enthalten Breite − 1 = 10 und Höhe − 1 = 8 in Makroblöcken |
+| `+0x1180` | `009000b0` | Höhe 144, Breite 176 in Pixeln |
+| `+0x1200`–`+0x1284` | vor dem ersten Bild Zufallswerte, danach 0 bzw. `ffffffff` | Tabelle im internen Speicher ❓ |
+
+**Noch nicht gesehen:** die Adressen der Referenzbilder. Laut Zerlegung schreibt `H264DecDecode_NALU` sie in einer
+Schleife über die Referenzliste in einen weiteren Block (um GLB+`0x1480`–`0x1600`, Berechnung über Hilfsfunktionen,
+noch nicht sicher entschlüsselt ❓). Nächster Schritt: diesen Block gezielt mitlesen.
+
 ## 28./29.11.: Die drei Ursachen des Hängers (Handy 2, Kernel `7.1.0-rc1-g3815c63dc8c1`)
 
 **Ergebnis:** Der VSP ist nicht gesperrt und nicht defekt. Lesen über die IOMMU, die Startcode-Suche der
