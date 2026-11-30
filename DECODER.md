@@ -393,6 +393,21 @@ dem Slice-Kopf (Länge = NAL − Startcode) – sie liest den Slice-Kopf offenba
 wäre das bequem. Grenze der Messung: Der Mitschnitt tastet alle ~0,1 ms ab, Werte, die innerhalb eines Bildes
 gesetzt und wieder gelöscht werden, sieht er nicht.
 
+**Größere Bilder (30.11.):** Erst scheiterten alle Größen ab 352×288 – nicht am VSP, sondern an unserem Treiber:
+Der DMA-Kern teilt eine IOMMU-Abbildung standardmäßig in Abschnitte von höchstens 64 KiB, `GET_IOVA` verlangt
+aber ein zusammenhängendes Stück („Puffer nicht zusammenhaengend abgebildet (65536 von 155648 Bytes)“; bei 720p
+traf es den Makroblock-Puffer, die Bibliothek meldete dann „mbinfo memory is not enough“). Abhilfe:
+`dma_set_max_seg_size(dev, UINT_MAX)` beim Laden. Danach, je 10 Bilder Baseline, QP 28:
+
+| Größe | Ergebnis |
+|---|---|
+| 352×288 | 10/10 bitgleich ✅ |
+| 1280×720 | 10/10 bitgleich ✅ |
+| 1920×1080 | 10/10 im **sichtbaren** Bereich bitgleich ✅ (Y und UV). H.264 kodiert 1088 Zeilen und schneidet 8 ab; nur diese Füllzeilen (8 Zeilen Y, 4 Zeilen UV) füllen Hardware und Software verschieden – sie werden nie angezeigt |
+
+Die Gesamtlaufzeiten (Programmstart, 13 NAL-Einheiten, Bilder als Dateien schreiben) sind für Hard- und Software
+gleich groß (~1 s) und sagen über die Decoder-Geschwindigkeit nichts; dafür braucht es eine eigene Messung.
+
 ## 28./29.11.: Die drei Ursachen des Hängers (Handy 2, Kernel `7.1.0-rc1-g3815c63dc8c1`)
 
 **Ergebnis:** Der VSP ist nicht gesperrt und nicht defekt. Lesen über die IOMMU, die Startcode-Suche der

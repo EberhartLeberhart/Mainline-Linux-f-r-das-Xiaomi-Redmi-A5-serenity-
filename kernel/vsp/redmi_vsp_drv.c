@@ -1144,6 +1144,12 @@ static int redmi_vsp_probe(struct platform_device *pdev)
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return dev_err_probe(dev, ret, "DMA-Maske\n");
+	/*
+	 * Die Bibliothek braucht jeden Puffer als EIN zusammenhaengendes IOVA-Stueck. Ohne diese Zeile
+	 * teilt der DMA-Kern die Abbildung in Abschnitte von hoechstens 64 KiB (Standard), GET_IOVA
+	 * lehnt dann alles ab, was groesser ist (30.11.: Bildpuffer ab 352x288, Makroblock-Puffer).
+	 */
+	dma_set_max_seg_size(dev, UINT_MAX);
 
 	platform_set_drvdata(pdev, vsp);
 	ret = devm_pm_runtime_enable(dev);
