@@ -66,7 +66,16 @@ module_param(mitschnitt, bool, 0644);
  * Abhilfe: beim Laden wird das oberste Stueck des Fensters mit einer einzigen
  * Nullseite belegt, dann landet jedes Vorauslesen auf dieser Seite.
  */
-static bool cache_abgleich = true;
+/*
+ * Cache-Abgleich im Treiber (siehe redmi_vsp_sync): seit 01.12. aus. Er glich
+ * bei jedem Bild ALLE abgebildeten Puffer ab (bei 1080p ueber 50 MB) und
+ * kostete mehr Zeit als das Dekodieren selbst (1080p: 25,5 statt 10,4 ms je
+ * Bild). Das Testprogramm gleicht den Strompuffer selbst ab
+ * (DMA_BUF_IOCTL_SYNC) und schreibt die Endmarke selbst; ohne Abgleich im
+ * Treiber blieben 30/30 Bilder bitgleich. Fuer andere Aufrufer bleibt
+ * cache_abgleich=1 als Schalter.
+ */
+static bool cache_abgleich;
 static unsigned int schutz_mib = 32;
 module_param(schutz_mib, uint, 0444);
 MODULE_PARM_DESC(schutz_mib, "Schutzzone am Fensterende in MiB (0 = aus)");

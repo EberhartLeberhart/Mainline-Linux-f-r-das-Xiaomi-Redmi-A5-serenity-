@@ -528,3 +528,32 @@ daraus später einen eigenen, offenen V4L2-Treiber bauen.
 
 **Nicht vergessen:** Kein Treiber auf instabilem Fundament – die Abstürze der Taktsteuerung sind seit
 Patch 0059 behoben (siehe [FEHLT.md](FEHLT.md)).
+
+**Geschwindigkeit messen (01.12.):** `vsp_h264test` hat einen Messmodus (`VSP_MESSEN=1`): Er misst jeden
+`H264DecDecode`-Aufruf mit der monotonen Uhr, schreibt keine Bilddateien und unterdrückt die Ausgabe je Bild.
+Das Startskript `werkzeuge/handy/redmi-vsp-lauf.sh` liegt jetzt im Repo und schaltet im Messmodus die
+Kernel-Protokolle des Treibers ab:
+
+```
+VSP_MESSEN=1 VSP_B=1280 VSP_H=720 VSP_DATEI=/test/t720.h264 redmi-vsp-lauf.sh hw
+```
+
+Gemessen wird die Zeit je Slice-NAL-Einheit (Bibliothek + Hardware + Interrupt), nicht Programmstart und
+Dateizugriff. Testvideos: `testsrc`, je 300 Bilder, x264 Baseline, QP 28, 3 Referenzen, `-pix_fmt yuv420p`.
+VSP-Takt laut `clk_summary`: 384 MHz (vom Treiber nicht verändert). CPU: Regler `schedutil`, 1,04–1,23 GHz.
+
+| Größe | Treiber mit Cache-Abgleich | Treiber ohne Cache-Abgleich |
+|---|---|---|
+| 1280×720 | 11,7 ms je Bild = 85 Bilder/s | **4,6 ms je Bild = 216 Bilder/s** |
+| 1920×1080 | 25,5 ms je Bild = 39 Bilder/s | **10,4 ms je Bild = 96 Bilder/s** |
+
+**Die Bremse war unser eigener Treiber:** Er glich bei jedem Bild *alle* abgebildeten Puffer mit dem Cache ab
+(beim Start und noch einmal danach), bei 1080p über 50 MB – das kostete mehr als das Dekodieren. Ohne
+Abgleich blieben 30 von 30 Bildern (1280×720) bitgleich mit dem Software-Decoder, weil das Testprogramm den
+Strompuffer selbst abgleicht und die Endmarke selbst schreibt. `cache_abgleich` ist deshalb jetzt
+standardmäßig aus (als Schalter bleibt er). Was übrig bleibt, wächst weiter mit der Zahl der Makroblöcke
+(×2,25 Pixel → ×2,23 Zeit), das ist jetzt im Wesentlichen die Hardware: rund 1,3 µs je Makroblock.
+
+Die Zahlen des Software-Decoders (2–3 ms je Aufruf) sind **nicht vergleichbar**: Die Bibliothek arbeitet intern
+mit FFmpeg in mehreren Threads, der Aufruf kehrt zurück, bevor das Bild fertig ist (`no frame!`), und
+`testsrc` ist fast ein Standbild. Dafür bräuchte es ein echtes Video und eine Messung bis zur Ausgabe.
