@@ -528,3 +528,15 @@ daraus später einen eigenen, offenen V4L2-Treiber bauen.
 
 **Nicht vergessen:** Kein Treiber auf instabilem Fundament – die Abstürze der Taktsteuerung sind seit
 Patch 0059 behoben (siehe [FEHLT.md](FEHLT.md)).
+
+**Geschwindigkeit messen (01.12.):** `vsp_h264test` hat einen Messmodus (`VSP_MESSEN=1`): Er misst jeden
+`H264DecDecode`-Aufruf mit der monotonen Uhr, schreibt keine Bilddateien und unterdrückt die Ausgabe je Bild.
+Das Startskript `werkzeuge/handy/redmi-vsp-lauf.sh` liegt jetzt im Repo und schaltet im Messmodus die
+Kernel-Protokolle des Treibers ab:
+
+```
+VSP_MESSEN=1 VSP_B=1280 VSP_H=720 VSP_DATEI=/test/t720.h264 redmi-vsp-lauf.sh hw
+```
+
+Gemessen wird die Zeit je Slice-NAL-Einheit (Bibliothek + Hardware + Interrupt), nicht Programmstart und
+Dateizugriff. Ergebnisse folgen.

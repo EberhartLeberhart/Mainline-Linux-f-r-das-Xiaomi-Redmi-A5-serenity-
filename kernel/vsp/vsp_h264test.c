@@ -17,6 +17,12 @@
  * Aufruf (in der Chroot):
  *   /test/vsp_h264test /vendor/lib64/libomx_avcdec_hw_sprd.so /test/test.h264 176 144 /test/aus
  * Ergebnis: /test/aus/bild_NNN.nv12 in Ausgabereihenfolge, dazu ein Protokoll.
+ *
+ * Messmodus (VSP_MESSEN=1): misst jeden H264DecDecode-Aufruf mit der
+ * monotonen Uhr, schreibt keine Bilddateien und gibt weder Zeilen je
+ * NAL-Einheit noch die Meldungen der Bibliothek aus (Bildschirmausgabe ueber
+ * SSH wuerde die Messung verfaelschen). Am Ende eine Zusammenfassung:
+ * Bilder, Zeit je Bild (Mittel, kleinste, groesste) und Bilder je Sekunde.
  */
 #include <dlfcn.h>
 #include <stdarg.h>
@@ -29,6 +35,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 /* --- dma-buf-Heap (linux/dma-heap.h, linux/dma-buf.h) --- */
@@ -157,6 +164,16 @@ static size_t bild_groesse;
 static const char *ausgabe_ordner;
 static int ausgegeben;
 static int hw;			/* Hardware-Bibliothek? dann IOVAs holen */
+static int messen;		/* VSP_MESSEN=1: nur Zeiten, keine Dateien */
+static unsigned long log_zeilen;	/* Meldungen der Bibliothek (im Messmodus verschluckt) */
+
+static double jetzt_ms(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
+}
 
 static int dmabuf_neu(struct dmabuf *d, size_t n)
 {
@@ -294,6 +311,10 @@ static void bild_schreiben(struct bild *b, int64_t pts)
 	char name[512];
 	FILE *f;
 
+	if (messen) {		/* nur zaehlen */
+		ausgegeben++;
+		return;
+	}
 	dmabuf_sync(&b->b, SYNC_START | SYNC_READ);
 	snprintf(name, sizeof(name), "%s/bild_%03d.nv12", ausgabe_ordner, ausgegeben);
 	f = fopen(name, "wb");
@@ -381,6 +402,9 @@ int __android_log_vprint(int prio, const char *tag, const char *fmt, va_list ap)
 {
 	static const char p[] = "??VDIWEF";
 
+	log_zeilen++;
+	if (messen && prio < 6)	/* im Messmodus nur Fehler zeigen */
+		return 1;
 	fprintf(stderr, "LOG %c/%s: ", (prio >= 0 && prio < 8) ? p[prio] : '?', tag ? tag : "-");
 	vfprintf(stderr, fmt, ap);
 	fputc('\n', stderr);
@@ -413,6 +437,8 @@ int main(int argc, char **argv)
 	uint8_t *daten;
 	size_t laenge, pos = 0, anfang, nal;
 	int breite, hoehe, r, i, nr = 0;
+	int bilder_dek = 0;		/* Slice-NAL-Einheiten (Typ 1 und 5) */
+	double t, dt, summe = 0, kleinste = 1e9, groesste = 0, start;
 	void *lib;
 	FILE *f;
 
@@ -425,6 +451,7 @@ int main(int argc, char **argv)
 	ausgabe_ordner = argv[5];
 	mkdir(ausgabe_ordner, 0755);
 	hw = strstr(argv[1], "_hw_") != NULL;
+	messen = getenv("VSP_MESSEN") && getenv("VSP_MESSEN")[0] == '1';
 	bild_groesse = (size_t)((breite + 15) & ~15) * ((hoehe + 15) & ~15) * 3 / 2;
 
 	f = fopen(argv[2], "rb");
@@ -507,6 +534,7 @@ int main(int argc, char **argv)
 	printf("Puffer: Strom IOVA 0x%lx, %d Bilder zu %zu Bytes (Bild 0 IOVA 0x%lx)\n",
 	       strom.iova, anzahl_bilder, bild_groesse, bilder[0].b.iova);
 
+	start = jetzt_ms();
 	while ((nal = naechste_nal(daten, laenge, pos, &anfang))) {
 		struct vsp_eingabe ein;
 		struct vsp_ausgabe aus;
@@ -562,16 +590,31 @@ int main(int argc, char **argv)
 			memcpy((uint8_t *)&ein + 196, &ende, sizeof(ende));
 		}
 
+		t = jetzt_ms();
 		r = H264DecDecode(&handle, &ein, &aus);
+		dt = jetzt_ms() - t;
+		if ((k[0] & 0x1f) == 1 || (k[0] & 0x1f) == 5) {
+			bilder_dek++;
+			summe += dt;
+			if (dt < kleinste)
+				kleinste = dt;
+			if (dt > groesste)
+				groesste = dt;
+		}
+		if (r && messen)
+			printf("NAL %d Typ %d: Decode %d\n", nr, k[0] & 0x1f, r);
+		if (messen)
+			goto weiter;
 		printf("NAL %2d Typ %2d, %5zu Bytes: Decode %d, verbraucht %u, gueltig %d, Kopf %p, id %d, %ux%u\n",
 		       nr, k[0] & 0x1f, nal, r, ein.laenge, aus.bild_gueltig, aus.kopf,
 		       aus.bild_id, aus.breite, aus.hoehe);
 		if (nr < 4)
 			hexdump("Ausgabe-Struktur", &aus, 144);
 		fflush(stdout);
+weiter:
 		if (aus.bild_gueltig && aus.kopf)
 			bild_schreiben(aus.kopf, aus.pts);
-		if ((k[0] & 0x1f) == 7) {
+		if ((k[0] & 0x1f) == 7 && !messen) {
 			memset(info, 0, sizeof(info));
 			r = H264DecGetInfo(&handle, info);
 			printf("  GetInfo %d: Profil %u, %ux%u\n", r, ((uint32_t *)info)[0],
@@ -579,6 +622,8 @@ int main(int argc, char **argv)
 		}
 		nr++;
 	}
+
+	t = jetzt_ms() - start;
 
 	/* restliche Bilder abholen */
 	for (;;) {
@@ -588,11 +633,17 @@ int main(int argc, char **argv)
 
 		if (H264Dec_GetLastDspFrm(&handle, &kopf, &id, &pts) || !kopf)
 			break;
-		printf("GetLastDspFrm: Kopf %p, id %d, pts %lld\n", kopf, id, (long long)pts);
+		if (!messen)
+			printf("GetLastDspFrm: Kopf %p, id %d, pts %lld\n", kopf, id, (long long)pts);
 		bild_schreiben(kopf, pts);
 	}
 
 	printf("H264DecRelease: %d\n", H264DecRelease(&handle));
 	printf("fertig: %d NAL-Einheiten, %d Bilder ausgegeben\n", nr, ausgegeben);
+	if (messen && bilder_dek > 0)
+		printf("MESSUNG %s %dx%d: %d Bilder, Decode je Bild %.2f ms (min %.2f, max %.2f) = %.1f Bilder/s; "
+		       "Schleife gesamt %.0f ms = %.1f Bilder/s; %lu Meldungen der Bibliothek\n",
+		       hw ? "hw" : "sw", breite, hoehe, bilder_dek, summe / bilder_dek, kleinste, groesste,
+		       1000.0 * bilder_dek / summe, t, 1000.0 * bilder_dek / t, log_zeilen);
 	return 0;
 }
