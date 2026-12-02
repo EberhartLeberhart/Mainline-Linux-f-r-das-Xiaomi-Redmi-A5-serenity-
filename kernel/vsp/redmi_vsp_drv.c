@@ -150,7 +150,12 @@ static const u16 ms_bsm_off[] = { 0x00, 0x04, 0x08, 0x18, 0x1c };
  * printt_debug_register). Mitgelesen werden je 32 Eintraege.
  */
 #define MS_REF_N	(3 * 32)
-#define MS_N		(MS_MMU_N + MS_GLB_N + ARRAY_SIZE(ms_bsm_off) + MS_REF_N)
+/*
+ * Tabelle bei 0x3000 (Zerlegung von H264DecDecode_NALU, 02.12.): die Bibliothek schreibt per CPU
+ * 0x12 Woerter dorthin (VSP_TABLE_TRANSFER, Ziel 0x3000). Mitgelesen werden genau diese 18 Woerter.
+ */
+#define MS_TAB_N	0x12
+#define MS_N		(MS_MMU_N + MS_GLB_N + ARRAY_SIZE(ms_bsm_off) + MS_REF_N + MS_TAB_N)
 
 struct redmi_vsp {
 	struct device *dev;
@@ -598,7 +603,9 @@ static u32 ms_off(unsigned int i)
 	if (i < ARRAY_SIZE(ms_bsm_off))
 		return 0x8000 + ms_bsm_off[i];
 	i -= ARRAY_SIZE(ms_bsm_off);
-	return 0x2400 + (i / 32) * 0x100 + (i % 32) * 4;
+	if (i < MS_REF_N)
+		return 0x2400 + (i / 32) * 0x100 + (i % 32) * 4;
+	return 0x3000 + (i - MS_REF_N) * 4;
 }
 
 static void ms_vergleich(struct redmi_vsp *vsp, bool erstmal)
