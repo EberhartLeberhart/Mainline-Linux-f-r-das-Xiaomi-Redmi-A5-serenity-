@@ -385,12 +385,11 @@ Wert unterscheiden; je Video Software-Decoder als Maßstab und Hardware mit Mits
 |---|---|---|
 | 1 statt 3 Referenzbilder | `+0x104c` | `001f83de` statt `003f8bde` → Bits 20–21 = Zahl der Referenzen ✅ |
 | Entblocken aus | `+0x1048` | `00081000` statt `00001000` → Bit 19 = Entblocken aus ✅; dazu `+0x13f4` = 0 statt `8a8aa26a` (Filtertabelle ❓) |
-| QP 20 / 36 statt 28 | – | **kein** mitgelesenes Register ändert sich |
+| QP 20 / 36 statt 28 | – | ~~**kein** mitgelesenes Register ändert sich~~ – falsch, der QP steht in `+0x103c` Bits 25–30 (Korrektur 02.12.) |
 | je Bild | `+0x1050`–`+0x1058` | 2, 4, 6, … = Bildreihenfolge (POC) ✅ |
 
-Dass der QP in keinem Register auftaucht, passt zu `+0x1034`: Die Hardware bekommt die **ganze NAL-Einheit** ab
-dem Slice-Kopf (Länge = NAL − Startcode) – sie liest den Slice-Kopf offenbar selbst ❓. Für einen eigenen Treiber
-wäre das bequem. Grenze der Messung: Der Mitschnitt tastet alle ~0,1 ms ab, Werte, die innerhalb eines Bildes
+~~Dass der QP in keinem Register auftaucht, passt zu `+0x1034` … sie liest den Slice-Kopf offenbar selbst ❓~~ –
+**widerlegt am 02.12.:** Die Bibliothek wertet den Slice-Kopf aus und trägt die Werte in Register ein (siehe unten). Grenze der Messung: Der Mitschnitt tastet alle ~0,1 ms ab, Werte, die innerhalb eines Bildes
 gesetzt und wieder gelöscht werden, sieht er nicht.
 
 **Größere Bilder (30.11.):** Erst scheiterten alle Größen ab 352×288 – nicht am VSP, sondern an unserem Treiber:
@@ -557,3 +556,35 @@ standardmäßig aus (als Schalter bleibt er). Was übrig bleibt, wächst weiter 
 Die Zahlen des Software-Decoders (2–3 ms je Aufruf) sind **nicht vergleichbar**: Die Bibliothek arbeitet intern
 mit FFmpeg in mehreren Threads, der Aufruf kehrt zurück, bevor das Bild fertig ist (`no frame!`), und
 `testsrc` ist fast ein Standbild. Dafür bräuchte es ein echtes Video und eine Messung bis zur Ausgabe.
+
+## 02.12.: Wer liest den Slice-Kopf?
+
+**Die Bibliothek, nicht die Hardware.** Fünf Testvideos (176×144, je 10 Bilder, Baseline), die sich nur im
+Slice-Kopf unterscheiden, mit Mitschnitt (`vsp-varianten.sh`). Sollwerte aus den Videos selbst
+(`werkzeuge/pc/h264_kopf.py`). Jeder Wert des Slice-Kopfes steht in einem Register:
+
+| Wert im Slice-Kopf | Register | Beleg |
+|---|---|---|
+| Slice-QP | `+0x103c` Bits 25–30 | Grundvideo I 25 / P 28, CRF 17 … 18 – wie im Kopf ✅ |
+| Nummer des Slice im Bild | `+0x103c` ab Bit 16 | 0, 1, 2, … ✅ |
+| Makroblöcke im Bild | `+0x103c` Bits 0–7 | `0x63` = 99 bei 176×144 ✅ |
+| erster Makroblock | `+0x1044` = MB-Nummer ≪ 16 \| Zeile ≪ 8 \| Spalte | z. B. `0c0101` = MB 12, Zeile 1, Spalte 1 ✅ (beim ersten Slice nicht geschrieben) |
+| Ende des Slice | `+0x1120` = (Zeilen − 1) ≪ 16 \| letzte Spalte ≪ 8 \| letzte Zeile; `+0x1124` = letzte Zeile ≪ 16 \| letzte Spalte ≪ 8 \| `0x20` | 4 und 9 Slices ✅ |
+| Entblock-Versatz Alpha/Beta | `+0x1048` Bits 0–4 / 5–9 (5 Bit mit Vorzeichen, Wert = 2 × `_div2`) | `0x346` = +6 / −6 bei `-deblock 3:-3` ✅ |
+| Entblocken aus | `+0x1048` Bit 19 | 30.11. ✅ |
+
+Die Bibliothek startet die Hardware **einmal je Slice** (4 Slices × 10 Bilder = 40 Starts, 9 Slices = 90).
+
+| Video | Ergebnis |
+|---|---|
+| Grundvideo, CRF 28, Entblock-Versatz | je 10/10 bitgleich mit dem Software-Decoder ✅ |
+| 4 Slices je Bild | 10/10 bitgleich mit **FFmpeg** (PC, ganzes Video am Stück) ✅ |
+| 9 Slices je Bild | nicht gegen FFmpeg geprüft ❓ |
+
+Bei mehreren Slices taugt der Software-Decoder **nicht** als Maßstab: Er gibt bei Einzelfütterung je Slice
+ein eigenes (falsches) Bild aus – 40 statt 10. Die Hardware dagegen dekodiert richtig.
+
+**Für einen eigenen V4L2-Treiber** passt das zur zustandslosen Schnittstelle (stateless): Das Programm liefert
+den ausgewerteten Slice-Kopf, der Treiber trägt ihn in die Register ein. Offen ❓: Wie erfährt die Hardware,
+wo hinter dem Kopf die Makroblock-Daten anfangen? Die Bibliothek liest den Kopf über den Bitleser des VSP
+(`read_bits`, BSM+0x10/+0x20) – vermutlich macht die Hardware an dieser Bitstelle weiter.
