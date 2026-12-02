@@ -18,6 +18,9 @@
 #                                (mit test.h264), mit verschiedenen Zwischenschritten
 #   vsp_forscher.py satzende     nur ein NAL im Puffer, Endmarke 00 00 00 01 wie die Bibliothek
 #                                per CPU nach dem Abbilden - mit und ohne Cache-Abgleich
+#   vsp_forscher.py springen     Bitleser nach dem Startcode: Fenster BSM+0x10 zeigen, n Bit verbrauchen
+#                                (BSM+0x08 = n<<24 | 1 wie read_bits), Bitzaehler BSM+0x0c - springt der
+#                                Lesezeiger genau um n Bit? (Grundlage: Slice-Kopf im eigenen Treiber ueberspringen)
 #   vsp_forscher.py abstand      Gegenprobe: Testpuffer weit weg vom Fensterende (Fuellpuffer davor)
 #   vsp_forscher.py wie_bib      Einstellung wie die Android-Bibliothek (Mitschnitt 29.11.), drei Varianten:
 #                                IOMMU an / IOMMU aus (physisch) / IOMMU an mit Bypass ausserhalb des Fensters;
@@ -420,6 +423,79 @@ def satzende(reg, fd):
         os.close(dmafd)
 
 
+SPRUNG_DATEN = bytes.fromhex('00000001 65 b5 3c 9e 71 0f d2 48 a6 e3 5b 17 c9 84 2d f0 6a 3e 91 cc 05 7b')
+
+
+def bsm_bereit(reg):
+    """Wie read_bits: warten, bis BSM+0x20 Bit 0 (Daten bereit) gesetzt ist."""
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 0.01:
+        if reg.r(BSM + 0x20) & 1:
+            return True
+    return False
+
+
+def bsm_zeigen(reg, n):
+    """Wie show_bits: BSM+0x08 = n<<24, Fenster BSM+0x10 lesen (nichts verbrauchen)."""
+    reg.w(BSM + 0x08, n << 24)
+    return reg.r(BSM + 0x10)
+
+
+def bsm_springen(reg, n):
+    """Wie der zweite Schritt von read_bits: n Bit verbrauchen (BSM+0x08 = n<<24 | 1)."""
+    bereit = bsm_bereit(reg)
+    reg.w(BSM + 0x08, (n << 24) | 1)
+    return bereit
+
+
+def springen(reg, fd):
+    """Bekanntes Bitmuster hinter einem Startcode; nach jedem Sprung muss das Fenster genau die
+    Bits ab der neuen Stelle zeigen und der Bitzaehler BSM+0x0c um n weiterzaehlen."""
+    heap = os.open('/dev/dma_heap/system', os.O_RDWR)
+    inhalt = SPRUNG_DATEN + b'\x00\x00\x00\x01' + bytes(64)
+    iova, m, kd, kp = dma_puffer(heap, fd, 64 << 10, b'\x00', inhalt)
+    alle = int.from_bytes(inhalt[:len(SPRUNG_DATEN)], 'big')
+    nbits = len(SPRUNG_DATEN) * 8
+
+    def erwartet(pos, n=32):
+        return (alle >> (nbits - pos - n)) & ((1 << n) - 1) if pos + n <= nbits else None
+
+    ioctl(fd, VSP_RESET)
+    cfg_alt = reg.r(MMU_CFG)
+    reg.w(GLB + 0x10, 0xd0)
+    reg.w(GLB + 0x28, 0)
+    reg.w(GLB + 0x20, 0x4)
+    gefunden = suche(reg, iova)
+    print('Startcode gefunden: %s, Bitzaehler BSM+0x0c = %d, Zeiger BSM+0x04 = %#x' % (
+        'JA' if gefunden else 'NEIN', reg.r(BSM + 0x0c), reg.r(BSM + 0x04) & 0x3fffffff))
+    if gefunden:
+        bsm_bereit(reg)
+        fenster = bsm_zeigen(reg, 32)
+        start = next((p for p in range(0, nbits - 31) if erwartet(p) == fenster), None)
+        print('Fenster %#010x = Bit %s des Puffers (0 = erstes Bit des Startcodes)' % (fenster, start))
+        if start is not None:
+            pos, z0, ok_alle = start, reg.r(BSM + 0x0c), True
+            for n in (8, 5, 3, 16, 24, 32, 1, 7):
+                vorher = reg.r(BSM + 0x0c)
+                bereit = bsm_springen(reg, n)
+                pos += n
+                bsm_bereit(reg)
+                fenster = bsm_zeigen(reg, 32)
+                nachher = reg.r(BSM + 0x0c)
+                soll = erwartet(pos)
+                ok = soll is not None and fenster == soll
+                ok_alle &= ok
+                print('  %2d Bit springen: Fenster %#010x, Soll %-10s %-4s | Bitzaehler %d -> %d (%+d)%s' % (
+                    n, fenster, '%#010x' % soll if soll is not None else '-', 'OK' if ok else 'FALSCH',
+                    vorher, nachher, nachher - vorher, '' if bereit else '  (nicht bereit)'))
+            print('ERGEBNIS: %s; Bitzaehler gesamt %+d bei %d Bit gesprungen' % (
+                'alle Spruenge stimmen' if ok_alle else 'ABWEICHUNG', reg.r(BSM + 0x0c) - z0, pos - start))
+    print('Zustand: %s -> %s' % (zustand(reg), bus_frei(reg, fd)))
+    reg.w(MMU_CFG, cfg_alt)
+    ioctl(fd, VSP_FREE_IOVA, ctypes.addressof(kp))
+    m.close()
+
+
 def ueberlauf(reg, fd):
     """Kleiner Puffer ohne Startcode: der Decoder sucht weiter, ueber das Pufferende hinaus.
     Zeigt, ob dann der IOMMU-Fehler (+0xac) und der Haenger kommen wie bei der Bibliothek."""
@@ -529,8 +605,8 @@ def lesetest(reg, fd):
 def main():
     befehl = sys.argv[1] if len(sys.argv) > 1 else ''
     if befehl not in ('karte', 'lesetest', 'wie_bib', 'ueberlauf', 'abstand', 'bits', 'zweimal',
-                      'satzende'):
-        sys.exit('Aufruf: vsp_forscher.py karte|lesetest|wie_bib|ueberlauf|abstand|bits|zweimal|satzende')
+                      'satzende', 'springen'):
+        sys.exit('Aufruf: vsp_forscher.py karte|lesetest|wie_bib|ueberlauf|abstand|bits|zweimal|satzende|springen')
     fd = os.open(GERAET, os.O_RDWR)
     ioctl(fd, VSP_ACQUAIRE)
     ioctl(fd, VSP_ENABLE)
@@ -538,6 +614,9 @@ def main():
         reg = Register(fd)
         if befehl == 'karte':
             karte(reg)
+        elif befehl == 'springen':
+            print('Ruhezustand: %s' % zustand(reg))
+            springen(reg, fd)
         elif befehl == 'satzende':
             print('Ruhezustand: %s' % zustand(reg))
             satzende(reg, fd)
