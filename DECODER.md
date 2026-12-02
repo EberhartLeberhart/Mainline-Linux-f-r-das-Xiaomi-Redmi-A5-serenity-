@@ -611,3 +611,21 @@ laufender Bitzähler (Vermutung widerlegt); er gilt wohl nur nach dem Befehl `8`
 (V4L2 liefert die Länge als `header_bit_size`, in Schritten ≤ 32 Bit), Slice-Werte in die Register
 (Tabelle oben), Hardware starten. Noch nicht geprüft ❓: ein ganzes Bild so zu dekodieren – das ist schon
 der Treiber selbst.
+
+## 02.12.: Die Tabelle bei VSP +0x3000
+
+Neben den Registern schreibt die Bibliothek genau **eine Tabelle** per CPU in den VSP: 0x12 Wörter (72 Bytes)
+nach `+0x3000` (`VSP_TABLE_TRANSFER` aus `H264DecDecode_NALU`). Der Mitschnitt liest diese 18 Wörter jetzt mit
+(`MS_TAB_N` im Treiber). Ergebnis mit dem Grundvideo: **bei jedem Bild gleich** – einmal laden reicht.
+Aufbau: Zeilen zu 16 Bytes, jede beginnt mit einer laufenden Nummer 1…5; fast jedes Byte = 2 Bit Kennung +
+Wert 0…8. Vermutung ❓: eine CAVLC-Dekodiertabelle aus der H.264-Norm in Unisocs Packweise. Die Bytes stehen
+**nicht** im Repo (sie stammen aus der Bibliothek); für einen eigenen Treiber muss die Tabelle aus der Norm
+selbst erzeugt werden, sobald die Packweise verstanden ist.
+
+Nicht nötig für Baseline: CABAC-Kontexte (`+0x1800`, `init_contexts`) und Skalierungsmatrizen (`+0x1400`,
+`H264Dec_Cfg_ScalingMatix`). `H264Dec_init_global_para` reserviert nur Speicher, schreibt keine Register.
+
+**Nächster Schritt – Wiedergabe:** ein eigenes Programm setzt den vollständigen Registerstand eines Bildes
+aus dem Mitschnitt (mit eigenen Pufferadressen), sucht den Startcode, überspringt den Slice-Kopf und startet.
+Bitgleich mit dem Bild der Bibliothek → vollständiges Rezept ohne Bibliothek; dann Schritt für Schritt
+kürzen, bis nur verstandene Register übrig sind.
