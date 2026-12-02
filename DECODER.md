@@ -588,3 +588,26 @@ ein eigenes (falsches) Bild aus – 40 statt 10. Die Hardware dagegen dekodiert 
 den ausgewerteten Slice-Kopf, der Treiber trägt ihn in die Register ein. Offen ❓: Wie erfährt die Hardware,
 wo hinter dem Kopf die Makroblock-Daten anfangen? Die Bibliothek liest den Kopf über den Bitleser des VSP
 (`read_bits`, BSM+0x10/+0x20) – vermutlich macht die Hardware an dieser Bitstelle weiter.
+
+## 02.12.: Der Bitleser (BSM) – wie der Slice-Kopf übersprungen wird
+
+**Die Bibliothek liest den Slice-Kopf über den Bitleser des VSP; danach steht der Lesezeiger hinter dem
+Kopf, und die Hardware dekodiert ab dort.** Ablauf der Lesefunktionen (aus dem Maschinencode
+nachvollzogen, Interoperabilität):
+
+| Funktion | Register |
+|---|---|
+| `show_bits(n)` | `BSM+0x08 = n ≪ 24`, Fenster `BSM+0x10` lesen |
+| `read_bits(n)` | warten auf `BSM+0x20` Bit 0, `BSM+0x08 = n ≪ 24`, `BSM+0x10` lesen, dann `BSM+0x08 = (n ≪ 24) \| 1` = n Bit verbrauchen |
+| `ue_v` / `se_v` | `BSM+0x24 = 1` bzw. `2`, Wert aus `BSM+0x28`; `BSM+0x24` Bit 2 = Fehler (die Hardware dekodiert Exp-Golomb selbst) |
+| `flush_left_byte` | `BSM+0x08 = 8`, warten auf `BSM+0x20`, dann `BSM+0x0c` lesen |
+
+**Beweis am Gerät** (`vsp_forscher.py springen`): Startcode-Suche wie die Bibliothek, danach zeigt das
+Fenster `0x00000001` (Bit 0 = erstes Bit des Startcodes). Acht Sprünge (8, 5, 3, 16, 24, 32, 1, 7 Bit,
+zusammen 96) – nach jedem zeigt `BSM+0x10` genau die erwarteten 32 Bit ✅. `BSM+0x0c` bleibt dabei 0: kein
+laufender Bitzähler (Vermutung widerlegt); er gilt wohl nur nach dem Befehl `8`.
+
+**Für einen eigenen V4L2-Treiber:** Startcode-Suche, dann Startcode + NAL-Kopf + Slice-Kopf überspringen
+(V4L2 liefert die Länge als `header_bit_size`, in Schritten ≤ 32 Bit), Slice-Werte in die Register
+(Tabelle oben), Hardware starten. Noch nicht geprüft ❓: ein ganzes Bild so zu dekodieren – das ist schon
+der Treiber selbst.
