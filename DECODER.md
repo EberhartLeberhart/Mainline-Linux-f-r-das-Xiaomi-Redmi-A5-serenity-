@@ -614,7 +614,8 @@ der Treiber selbst.
 
 ## 02.12.: Die Tabelle bei VSP +0x3000
 
-Neben den Registern schreibt die Bibliothek genau **eine Tabelle** per CPU in den VSP: 0x12 Wörter (72 Bytes)
+Neben den Registern schreibt die Bibliothek genau **eine Tabelle** per CPU in den VSP: ~~0x12 Wörter (72 Bytes)~~
+**0x48 Wörter (288 Bytes, `+0x3000`–`+0x311c`; Korrektur 03.12., der Zähler wird intern mal 4 genommen)**
 nach `+0x3000` (`VSP_TABLE_TRANSFER` aus `H264DecDecode_NALU`). Der Mitschnitt liest diese 18 Wörter jetzt mit
 (`MS_TAB_N` im Treiber). Ergebnis mit dem Grundvideo: **bei jedem Bild gleich** – einmal laden reicht.
 Aufbau: Zeilen zu 16 Bytes, jede beginnt mit einer laufenden Nummer 1…5; fast jedes Byte = 2 Bit Kennung +
@@ -629,3 +630,41 @@ Nicht nötig für Baseline: CABAC-Kontexte (`+0x1800`, `init_contexts`) und Skal
 aus dem Mitschnitt (mit eigenen Pufferadressen), sucht den Startcode, überspringt den Slice-Kopf und startet.
 Bitgleich mit dem Bild der Bibliothek → vollständiges Rezept ohne Bibliothek; dann Schritt für Schritt
 kürzen, bis nur verstandene Register übrig sind.
+
+## 03.12.: Erstes Bild ohne Android-Bibliothek – bitgleich
+
+**Der VSP hat ein I-Bild (176×144) ganz ohne Android-Bibliothek dekodiert, alle 38016 Bytes gleich dem Bild
+der Bibliothek.** Weg dorthin:
+
+1. **Schreibspur** (`vsp_h264test`, `VSP_SPUR=Datei`): Das Testprogramm biegt in der Sprungtabelle (GOT) der
+   Bibliothek `mmap`/`munmap`/`ioctl` auf eigene Funktionen um (unter Android greift das Überdecken per
+   Symbolname nicht, die libc-Symbole sind versioniert). Die Bibliothek bekommt statt der Register einen
+   gesperrten Bereich; jeder Zugriff löst SIGSEGV aus, der Behandler führt ihn auf den echten Registern aus und
+   schreibt Art/Versatz/Wert mit (auch Register, die sich nicht zurücklesen lassen). Grundvideo: 5615 Zugriffe,
+   davon 4579 Schreibzugriffe, 0 unbekannte Befehle. Die Spur selbst bleibt privat (enthält die Tabelle).
+2. **Was die Spur zeigte** (gegenüber den Annahmen vom 02.12.):
+   - Tabelle bei `+0x3000`: 72 statt 18 Wörter.
+   - `0x10c0` und `0x1100`–`0x1134` schreibt die Bibliothek **nie** – Statusregister der Hardware.
+   - Je Bild zusätzlich (nicht zurücklesbar): `0x1184`–`0x1198`, `0x1200`–`0x1284` (`0x1280 = 0xffffffff`,
+     P-Bilder `…fe`/`…fc`/`…f8`), `0x2000`–`0x2084` (`0x2080 = 0xffffffff`); `0x1020 = 0x11000004` (I),
+     `0x11010004` (P).
+   - Beim Öffnen einmal Nullen nach `0x1288`–`0x14fc` und `0x2088`–`0x2184`.
+   - Start: zusätzlich IOMMU `+0xa0 = 0xff` (die „mmu mask“), danach `+0xa0 = 0`, `+0xa4 = 0xff`.
+   - Bitleser: zwei Suchen (`BSM+04 = 0xC…`), dann Lesemodus (`BSM+04 = 0x8…`, Länge bis Pufferende), dann liest
+     die Bibliothek NAL-Kopf und Slice-Kopf (u. a. `ue_v` über `BSM+0x24`).
+3. **Nachspielen** (`vsp_forscher.py nachspielen`): Öffnungsblock und alle Schreibzugriffe des I-Bildes aus der
+   Spur in derselben Reihenfolge; ersetzt werden nur die Bitleser-Zugriffe (eigene Suche, Lesemodus,
+   Kopf überspringen), die Pufferadressen und die ioctls.
+
+| Versuch | Ergebnis |
+|---|---|
+| Registerstand aus dem Mitschnitt (02.12.) | Interrupt, aber nur 37 von 99 Makroblöcken, Inhalt falsch |
+| Spur nachspielen, Startcode 4 Bytes | 97 von 99 Makroblöcken, alles Dekodierte bitgleich |
+| Spur nachspielen, **Startcode 3 Bytes wie im Video** | **99/99, bitgleich** ✅ |
+
+Die Slice-Länge `0x1034` (hier `0xb30`) gilt also ab dem Ende eines **3-Byte**-Startcodes; mit einem 4-Byte-
+Startcode fehlt das letzte Byte und damit die letzten Makroblöcke. Eine Vermutung war falsch: Im Lesemodus
+überspringt der Bitleser den Startcode **nicht** selbst (erstes Byte bleibt `0x00`).
+
+**Nächste Schritte:** P-Bilder nachspielen (Referenzliste, mbinfo), dann die Spur auf verstandene Register
+kürzen und die Tabelle aus der H.264-Norm selbst erzeugen – Grundlage für den eigenen V4L2-Treiber.
