@@ -33,6 +33,10 @@
 #                                Oeffnungsblock + alle Schreibzugriffe des I-Bildes in Reihenfolge; ersetzt
 #                                werden nur Bitleser-Zugriffe (eigene Suche + Kopf ueberspringen), Puffer-
 #                                adressen und ioctls. Ergebnis /root/wiedergabe.nv12 + Vergleich
+#   vsp_forscher.py eigen [VIDEO] [BREITE HOEHE] [SPUR]
+#                                ganzes Video OHNE Bibliothek UND ohne ihre Registerwerte: alle Register aus
+#                                SPS/PPS/Slice-Kopf selbst berechnet (DECODER.md 03.12.); aus der privaten
+#                                Spur kommt nur noch die Tabelle +0x3000. Vergleich mit aus_hw/bild_NNN.nv12
 #   vsp_forscher.py abstand      Gegenprobe: Testpuffer weit weg vom Fensterende (Fuellpuffer davor)
 #   vsp_forscher.py wie_bib      Einstellung wie die Android-Bibliothek (Mitschnitt 29.11.), drei Varianten:
 #                                IOMMU an / IOMMU aus (physisch) / IOMMU an mit Bypass ausserhalb des Fensters;
@@ -589,6 +593,53 @@ def idr_kopf_bits(d):
     raise ValueError('keine IDR-Einheit gefunden')
 
 
+def slice_koepfe(d):
+    """Je Slice-Einheit (Typ 1/5): (Anfang Startcode, Anfang Nutzdaten, Ende, Kopflaenge in Bit nach dem NAL-Kopf)."""
+    sps, pps, aus = {}, {}, []
+    for a, b, e in nal_einheiten(d):
+        t, ref, br = d[b] & 0x1f, d[b] >> 5, Bits(d[b + 1:e])
+        if t == 7:
+            br.u(24); br.ue(); sps['fn'] = br.ue() + 4; sps['poc'] = br.ue()
+            if sps['poc'] == 0:
+                sps['lsb'] = br.ue() + 4
+        elif t == 8:
+            br.ue(); br.ue(); br.u(1); br.u(1); br.ue(); br.ue(); br.ue(); br.u(1); br.u(2)
+            br.se(); br.se(); br.se(); pps['dfc'] = br.u(1)
+        elif t in (1, 5):
+            br.ue(); st = br.ue() % 5; br.ue(); br.u(sps['fn'])
+            if t == 5:
+                br.ue()
+            if sps['poc'] == 0:
+                br.u(sps['lsb'])
+            if st == 0:                         # P: Anzahl Referenzen, Listenaenderung
+                if br.u(1):
+                    br.ue()
+                if br.u(1):
+                    while br.ue() != 3:
+                        br.ue()
+            if ref:                             # dec_ref_pic_marking
+                if t == 5:
+                    br.u(1); br.u(1)
+                elif br.u(1):
+                    while True:
+                        m = br.ue()
+                        if m == 0:
+                            break
+                        if m in (1, 3):
+                            br.ue()
+                        if m == 2:
+                            br.ue()
+                        if m in (3, 6):
+                            br.ue()
+                        if m == 4:
+                            br.ue()
+            br.se()                             # slice_qp_delta
+            if pps['dfc'] and br.ue() != 1:
+                br.se(); br.se()
+            aus.append((a, b, e, br.p))
+    return aus
+
+
 def wiedergabe(reg, fd, video, tabelle):
     d = open(video, 'rb').read()
     a, b, e, kopf = idr_kopf_bits(d)
@@ -703,29 +754,22 @@ def spur_lesen(pfad):
     return z
 
 
-def nachspielen(reg, fd, video, spurdatei):
+def nachspielen(reg, fd, video, spurdatei, anzahl=10):
     d = open(video, 'rb').read()
-    a, b, e, kopf = idr_kopf_bits(d)
-    nal = b'\0\0\1' + d[b:e]                  # kurzer Startcode wie im Video (Laenge 0x1034 zaehlt ab dahinter)
+    slices = slice_koepfe(d)
     sp = spur_lesen(spurdatei)
-    # Oeffnungsblock: von der ersten RESET bis zum ersten DISABLE; I-Bild: der RESET..COMPLETE-Block,
-    # in dem 0x1020 = 0x11000004 geschrieben wird
-    resets = [i for i, x in enumerate(sp) if x[0] == 'I' and x[1] == 0x6d08]
-    oeffnen = sp[resets[0]:next(i for i in range(resets[0], len(sp)) if sp[i][0] == 'I' and sp[i][1] == 0x6d04)]
-    bild = None
+    istI = lambda o: o[0] == 'I'
+    resets = [i for i, x in enumerate(sp) if istI(x) and x[1] == 0x6d08]
+    oeffnen = sp[resets[0]:next(i for i in range(resets[0], len(sp)) if istI(sp[i]) and sp[i][1] == 0x6d04)]
+    bilder = []
     for r in resets:
-        ende = next(i for i in range(r, len(sp)) if sp[i][0] == 'I' and sp[i][1] in (0x6d07, 0x6d04))
+        ende = next(i for i in range(r, len(sp)) if istI(sp[i]) and sp[i][1] in (0x6d07, 0x6d04))
         blk = sp[r:ende + 1]
-        if ('W', 0x1020, 0x11000004) in blk:
-            bild = blk
-            break
-    if not bild:
-        sys.exit('kein I-Bild in der Spur gefunden')
-    wb = {o: v for t, o, v in bild if t == 'W'}
-    lib_aus, lib_mb, lib_ext = wb[0x1088], wb[0x1090], wb[0x2400] - 0x12
-    tab = sum(1 for t, o, v in bild if t == 'W' and 0x3000 <= o < 0x4000)
-    print('Spur: %d Eintraege; Oeffnungsblock %d, I-Bild %d Zugriffe (Tabelle %d Woerter); Kopf %d Bit' % (
-        len(sp), len(oeffnen), len(bild), tab, kopf))
+        if ('W', 0x1028, 1) in blk:
+            bilder.append(blk)
+    bilder = bilder[:min(anzahl, len(slices))]
+    print('Spur: %d Eintraege, %d Bilder; Video: %d Slices; Kopflaengen %s Bit' % (
+        len(sp), len(bilder), len(slices), [k for _, _, _, k in slices[:len(bilder)]]))
 
     heap = os.open('/dev/dma_heap/system', os.O_RDWR)
     puffer = []
@@ -733,85 +777,362 @@ def nachspielen(reg, fd, video, spurdatei):
         p = dma_puffer(heap, fd, groesse, fuell, kopfdaten)
         puffer.append(p)
         return p
-    strom = neu(64 << 10, b'\x00', nal + b'\0\0\0\1')
-    aus = neu(40 << 10, b'\x55')
-    mbinfo = neu(12 << 10, b'\x00')
+    # Puffer der Bibliothek -> eigene (Werte >> 4); Ausgabe Y, UV = Y + 0x630, mbinfo, Platzhalter
+    aus_map, mb_map = {}, {}
+    for blk in bilder:
+        w = {o: v for t, o, v in blk if t == 'W'}
+        if w[0x1088] not in aus_map:
+            aus_map[w[0x1088]] = neu(40 << 10, b'\x55')
+        if w[0x1090] not in mb_map:
+            mb_map[w[0x1090]] = neu(12 << 10, b'\x00')
     ext = neu(48 << 10, b'\x00')
+    w0 = {o: v for t, o, v in bilder[0] if t == 'W'}
+    lib_ext = w0[0x2400] - 0x12
+    uv = W_Y >> 4
 
     def adresse(off, v):
-        """Pufferadressen der Bibliothek (>> 4) durch eigene ersetzen."""
-        if off in (0x1088, 0x108c) or (0x2400 <= off < 0x2600 and lib_aus <= v < lib_aus + 0x1000):
-            return (aus[0] >> 4) + (v - lib_aus)
-        if off == 0x1090 or (0x2600 <= off < 0x2700 and v == lib_mb):
-            return (mbinfo[0] >> 4) + (v - lib_mb)
-        if 0x2400 <= off < 0x2700:
+        if off in (0x1088, 0x108c, 0x1090) or 0x2400 <= off < 0x2700:
+            for basis, p in aus_map.items():
+                if v in (basis, basis + uv):
+                    return (p[0] >> 4) + (v - basis)
+            if v in mb_map:
+                return mb_map[v][0] >> 4
             return (ext[0] >> 4) + (v - lib_ext)
         return v
 
-    def abspielen(eintraege, mit_bsm):
-        gesucht = False
-        for t, off, v in eintraege:
-            if t != 'W':
-                continue
-            if off == 0x1080 or 0x8000 <= off < 0x9000:
-                if mit_bsm and not gesucht:
-                    gesucht = True
-                    if not suche(reg, strom[0]):
-                        print('Startcode NICHT gefunden')
-                        return False
-                    # dritter Schritt wie die Bibliothek: Lesemodus (BSM+04 Bit 30 aus), Laenge bis Pufferende
-                    t0 = time.monotonic()
-                    while reg.r(BSM + 0x18) & 0x08000000 and time.monotonic() - t0 < 0.01:
-                        pass
-                    reg.w(BSM + 0x04, 0)
-                    t0 = time.monotonic()
-                    while reg.r(BSM + 0x18) & 0x08000000 and time.monotonic() - t0 < 0.01:
-                        pass
-                    reg.w(GLB + 0x80, (strom[0] & ~0xf) >> 4)
-                    reg.w(BSM + 0x08, 6)
-                    reg.w(BSM + 0x04, 0x80000000 | (strom[0] & 0xf))
-                    reg.w(BSM + 0x00, 0x80000000 | ((64 << 10) - (strom[0] & 0xf)))
-                    bsm_bereit(reg)
-                    erstes = bsm_zeigen(reg, 8)
-                    print('Lesemodus: erstes Byte %#04x (%s)' % (
-                        erstes, 'Startcode schon uebersprungen' if erstes == nal[3] else 'Startcode noch davor'))
-                    rest = (8 if erstes == nal[3] else 24 + 8) + kopf
-                    while rest:
-                        n = min(rest, 32)
-                        bsm_springen(reg, n)
-                        rest -= n
-                    bsm_bereit(reg)
-                    print('Startcode gefunden, Fenster nach dem Kopf %#010x' % bsm_zeigen(reg, 32))
-                continue
-            reg.w(off, adresse(off, v))
+    def bsm_frei():
+        t0 = time.monotonic()
+        while reg.r(BSM + 0x18) & 0x08000000 and time.monotonic() - t0 < 0.01:
+            pass
+
+    def bsm_cfg(iova, off, suchen, laenge):
+        """wie H264Dec_cfg_bsm: Basis (>>4), Befehl 6, Start (Bit 30 = suchen), Laenge; beim Suchen
+        warten auf "gefunden" (BSM+0x1c Bit 2)."""
+        bsm_frei()
+        reg.w(GLB + 0x80, (iova & ~0xf) >> 4)
+        reg.w(BSM + 0x08, 6)
+        reg.w(BSM + 0x04, (0xC0000000 if suchen else 0x80000000) | ((iova & 0xf) + off))
+        reg.w(BSM + 0x00, 0x80000000 | laenge)
+        if not suchen:
+            return True
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 0.05:
+            if reg.r(BSM + 0x1c) & 4:
+                return True
+        return False
+
+    def bitleser(strom, sc, kopf):
+        """Ablauf der Bibliothek (Spur): Suche ab Pufferanfang, zweite Suche ab dem Startcode (liefert
+        in BSM+0x38 die NAL-Laenge = Datenende), dann Lesemodus ab dem NAL-Kopf."""
+        voll = 64 << 10
+        if not bsm_cfg(strom[0], 0, True, voll):
+            return False
+        bsm_frei(); reg.w(BSM + 0x04, 0); bsm_frei()
+        if not bsm_cfg(strom[0], sc, True, voll - sc):
+            return False
+        laenge = reg.r(BSM + 0x38)
+        bsm_frei(); reg.w(BSM + 0x04, 0); bsm_frei()
+        bsm_cfg(strom[0], sc, False, voll - sc)
+        bsm_bereit(reg)
+        erstes = bsm_zeigen(reg, 8)
+        rest = 8 + kopf                         # NAL-Kopf + Slice-Kopf
+        while rest:
+            n = min(rest, 32)
+            bsm_springen(reg, n)
+            rest -= n
+        bsm_bereit(reg)
+        bitleser.info = 'BSM+0x38 %#x, erstes Byte %#04x' % (laenge, erstes)
         return True
 
     ioctl(fd, VSP_RESET)
-    abspielen(oeffnen, False)
-    ioctl(fd, VSP_RESET)
-    if abspielen(bild, True):
+    for t, off, v in oeffnen:
+        if t == 'W' and off != 0x1080 and not 0x8000 <= off < 0x9000:
+            reg.w(off, v)
+    gleich_alle = 0
+    for nr, blk in enumerate(bilder):
+        a, b, e, kopf = slices[nr]
+        sc = b - a                              # Startcode wie im Video, so bekam ihn auch die Bibliothek
+        strom = neu(64 << 10, b'\x00', d[a:e] + b'\0\0\0\1')
+        ioctl(fd, VSP_RESET)
+        gesucht = ok = False
+        for t, off, v in blk:
+            if t != 'W':
+                continue
+            if off == 0x1080 or 0x8000 <= off < 0x9000:
+                if not gesucht:
+                    gesucht = True
+                    ok = bitleser(strom, sc, kopf)
+                continue
+            reg.w(off, adresse(off, v))
         status = ctypes.c_uint32(0)
         try:
             ioctl(fd, VSP_COMPLETE, ctypes.addressof(status))
-            ok = 'Interrupt'
-        except OSError as fehler:
-            ok = 'KEIN Interrupt (%s)' % fehler
-        print('%s: Status %#x, +0x120 %#x, %s' % (ok, status.value, reg.r(GLB + 0x120), zustand(reg)))
+            irq = 'Interrupt'
+        except OSError:
+            irq = 'KEIN Interrupt'
+        ende_mb = reg.r(GLB + 0x120)
         for off, v in ((0xa0, 0), (GLB + 0x04, 0), (GLB + 0x08, 0x1fff), (0xa4, 0xff), (GLB + 0x28, 0)):
-            reg.w(off, v)                       # Aufraeumen wie die Bibliothek
-        afd = struct.unpack_from('<i', aus[2])[0]
+            reg.w(off, v)
+        wb = {o: v for tt, o, v in blk if tt == 'W'}
+        a = aus_map[wb[0x1088]]
+        afd = struct.unpack_from('<i', a[2])[0]
         dmabuf_sync(afd, False)
-        b2 = bytes(aus[1][0:W_Y * 3 // 2])
+        bild = bytes(a[1][0:W_Y * 3 // 2])
         dmabuf_sync(afd, True)
-        open('/root/wiedergabe.nv12', 'wb').write(b2)
-        y = b2[:W_Y]
-        print('Ausgabe: Y %d/%d und UV %d/%d Bytes noch 0x55 -> /root/wiedergabe.nv12' % (
-            y.count(0x55), W_Y, b2[W_Y:].count(0x55), len(b2) - W_Y))
-        ref = '/srv/vsp-android/test/aus_hw/bild_000.nv12'
+        open('/root/wiedergabe_%03d.nv12' % nr, 'wb').write(bild)
+        ref = '/srv/vsp-android/test/aus_hw/bild_%03d.nv12' % nr
+        vgl = '-'
         if os.path.exists(ref):
-            r = open(ref, 'rb').read()[:len(b2)]
-            print('Vergleich mit %s: %s (%d von %d Bytes gleich)' % (
-                ref, 'BITGLEICH' if r == b2 else 'verschieden', sum(1 for x, q in zip(b2, r) if x == q), len(b2)))
+            r = open(ref, 'rb').read()[:len(bild)]
+            gleich = sum(1 for x, q in zip(bild, r) if x == q)
+            vgl = 'BITGLEICH' if r == bild else '%d/%d gleich' % (gleich, len(bild))
+            gleich_alle += r == bild
+        print('Bild %d (%s, Startcode %d Byte, Kopf %d Bit): %s, %s, Status %#x, Ende-MB %#x -> %s' % (
+            nr, 'I' if wb.get(0x1020) == 0x11000004 else 'P', sc, kopf,
+            getattr(bitleser, 'info', '') if ok else 'Startcode NICHT gefunden',
+            irq, status.value, ende_mb, vgl))
+    print('ERGEBNIS: %d von %d Bildern bitgleich' % (gleich_alle, len(bilder)))
+    print('Zustand: %s -> %s' % (zustand(reg), bus_frei(reg, fd)))
+    for p in puffer:
+        ioctl(fd, VSP_FREE_IOVA, ctypes.addressof(p[3]))
+        p[1].close()
+
+
+def strom_lesen(d):
+    """SPS, PPS und je Slice: Startcode-Laenge, Nutzdaten, Kopffelder, Kopflaenge (Baseline, POC-Typ 2)."""
+    sps, pps, aus = {}, {}, []
+    for a, b, e in nal_einheiten(d):
+        t, ref, br = d[b] & 0x1f, d[b] >> 5, Bits(d[b + 1:e])
+        if t == 7:
+            br.u(24); br.ue(); sps['fn'] = br.ue() + 4; sps['poct'] = br.ue()
+            if sps['poct'] == 0:
+                sps['lsb'] = br.ue() + 4
+            sps['nref'] = br.ue(); br.u(1); sps['wmb'] = br.ue() + 1; sps['hmb'] = br.ue() + 1
+        elif t == 8:
+            br.ue(); br.ue(); br.u(1); br.u(1); br.ue(); pps['nref0'] = br.ue() + 1; br.ue(); br.u(1); br.u(2)
+            pps['qp'] = 26 + br.se(); br.se(); br.se(); pps['dfc'] = br.u(1)
+        elif t in (1, 5):
+            x = {'t': t, 'ref': ref, 'a': a, 'b': b, 'e': e}
+            x['fm'] = br.ue(); x['st'] = br.ue() % 5; br.ue(); x['fn'] = br.u(sps['fn'])
+            if t == 5:
+                br.ue()
+            if sps['poct'] == 0:
+                br.u(sps['lsb'])
+            x['nact'] = pps['nref0']
+            if x['st'] == 0:
+                if br.u(1):
+                    x['nact'] = br.ue() + 1
+                if br.u(1):
+                    while br.ue() != 3:
+                        br.ue()
+            if ref:
+                if t == 5:
+                    br.u(1); br.u(1)
+                elif br.u(1):
+                    while True:
+                        m = br.ue()
+                        if m == 0:
+                            break
+                        if m in (1, 3, 2, 6, 4):
+                            br.ue()
+                        if m == 3:
+                            br.ue()
+            x['qp'] = pps['qp'] + br.se()
+            x['dbi'] = x['al'] = x['be'] = 0
+            if pps['dfc']:
+                x['dbi'] = br.ue()
+                if x['dbi'] != 1:
+                    x['al'] = 2 * br.se(); x['be'] = 2 * br.se()
+            x['kopf'] = br.p
+            aus.append(x)
+    return sps, pps, aus
+
+
+def slice_register(sps, x, slice_nr, poc, liste, im_speicher):
+    """Alle je Slice geschriebenen Register (Generator, gegen 190 Slices aus 6 Spuren geprueft)."""
+    w, p = {}, x['st'] == 0
+    mbs = sps['wmb'] * sps['hmb']
+    w[0x1020] = 0x11010004 if p else 0x11000004
+    w[0x1034] = x['e'] - x['b']
+    w[0x103c] = 0x80000000 | (x['qp'] << 25) | (slice_nr << 16) | mbs
+    w[0x1040] = 0
+    fm = x['fm']
+    w[0x1044] = (fm << 16) | ((fm // sps['wmb']) << 8) | (fm % sps['wmb'])
+    w[0x1048] = 0x1000 | (0x80000 if x['dbi'] == 1 else 0) | ((x['be'] & 0x1f) << 5) | (x['al'] & 0x1f)
+    w[0x104c] = ((im_speicher << 20) | 0x0f8000 | ((len(liste) - 1) << 10) | 0x3de) if p else 0x0fffde
+    for o in (0x1050, 0x1054, 0x1058):
+        w[o] = poc
+    w[0x105c] = w[0x1060] = 0
+    w[0x1180] = ((sps['hmb'] * 16) << 16) | (sps['wmb'] * 16)
+    w[0x1024] = (sps['hmb'] << 8) | sps['wmb']
+    f = 0xffffffff if p else 0
+    for o in (0x1064, 0x106c, 0x1070, 0x1074, 0x1078, 0x107c, 0x1160, 0x1164, 0x1168, 0x116c, 0x1170):
+        w[o] = f
+    v = 0
+    for i in range(5):
+        v |= ((liste[i][0] if i < len(liste) else 0x3f) & 0x3f) << (6 * i)
+    w[0x1068] = (v | 0xc0000000) if p else 0
+    for o in range(0x1184, 0x119c, 4):
+        w[o] = 0
+    for o in range(0x1200, 0x1284, 4):
+        w[o] = 0
+    for i, o in enumerate((0x1200, 0x1204, 0x1208)):
+        w[o] = liste[i][1] if i < len(liste) else 0
+    w[0x1280] = (~((1 << len(liste)) - 1)) & 0xffffffff
+    w[0x1284] = 0
+    for o in range(0x2000, 0x2088, 4):
+        w[o] = 0
+    w[0x2080] = 0xffffffff
+    return w
+
+
+def eigen(reg, fd, video, breite, hoehe, spurdatei):
+    d = open(video, 'rb').read()
+    sps, pps, sl = strom_lesen(d)
+    tab = [v for t, o, v in spur_lesen(spurdatei) if t == 'W' and 0x3000 <= o < 0x3120][:0x48]
+    if len(tab) != 0x48:
+        sys.exit('Tabelle: %d statt 72 Woerter in %s' % (len(tab), spurdatei))
+    groesse_y = breite * hoehe
+    bildbytes = groesse_y * 3 // 2
+    if sps['wmb'] * 16 != breite or sps['hmb'] * 16 != hoehe:
+        print('Achtung: Video %dx%d, angegeben %dx%d' % (sps['wmb'] * 16, sps['hmb'] * 16, breite, hoehe))
+    print('Video: %d Slices, %dx%d Makrobloecke, %d Referenzen; Tabelle 72 Woerter aus der Spur' % (
+        len(sl), sps['wmb'], sps['hmb'], sps['nref']))
+    heap = os.open('/dev/dma_heap/system', os.O_RDWR)
+    puffer = []
+    def neu(groesse, fuell, kopfdaten=b''):
+        p = dma_puffer(heap, fd, groesse, fuell, kopfdaten)
+        puffer.append(p)
+        return p
+    seite = lambda n: (n + 0xfff) & ~0xfff
+    ext = neu(seite(bildbytes + 2 * sps['wmb'] * sps['hmb'] * 64 + 0x200), b'\x00')
+    platz = ((ext[0] + 0x120) >> 4, (ext[0] + 0x120 + groesse_y) >> 4, (ext[0] + 0x120 + bildbytes) >> 4)
+    mbinfo_gr = seite(sps['wmb'] * sps['hmb'] * 128)
+
+    def bsm_frei():
+        t0 = time.monotonic()
+        while reg.r(BSM + 0x18) & 0x08000000 and time.monotonic() - t0 < 0.01:
+            pass
+
+    def bsm_cfg(iova, off, suchen, laenge):
+        bsm_frei()
+        reg.w(GLB + 0x80, (iova & ~0xf) >> 4)
+        reg.w(BSM + 0x08, 6)
+        reg.w(BSM + 0x04, (0xC0000000 if suchen else 0x80000000) | ((iova & 0xf) + off))
+        reg.w(BSM + 0x00, 0x80000000 | laenge)
+        if not suchen:
+            return True
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 0.05:
+            if reg.r(BSM + 0x1c) & 4:
+                return True
+        return False
+
+    def bitleser(strom, groesse, sc, kopf):
+        if not bsm_cfg(strom[0], 0, True, groesse):
+            return False
+        bsm_frei(); reg.w(BSM + 0x04, 0); bsm_frei()
+        if not bsm_cfg(strom[0], sc, True, groesse - sc):
+            return False
+        bsm_frei(); reg.w(BSM + 0x04, 0); bsm_frei()
+        bsm_cfg(strom[0], sc, False, groesse - sc)
+        bsm_bereit(reg)                         # erst warten, bis der Lesemodus steht (wie nachspielen)
+        erstes = bsm_zeigen(reg, 8)
+        bitleser.info = 'BSM+0x38 %#x, erstes Byte %#04x' % (reg.r(BSM + 0x38), erstes)
+        rest = 8 + kopf
+        while rest:
+            n = min(rest, 32)
+            bsm_springen(reg, n)
+            rest -= n
+        bsm_bereit(reg)
+        return True
+
+    # Oeffnen (wie die Bibliothek beim ersten Mal): IOMMU-Einstellung, Bus, Nullbloecke
+    ioctl(fd, VSP_RESET)
+    reg.w(0x04, 0xb)
+    reg.w(GLB + 0x10, 0xd0)
+    for o in list(range(0x1288, 0x1388, 4)) + list(range(0x2088, 0x2188, 4)) + list(range(0x1400, 0x1430, 4)) + \
+            list(range(0x1440, 0x1470, 4)) + list(range(0x1480, 0x1500, 4)):
+        reg.w(o, 0)
+
+    speicher = []                               # Referenzbilder [(nummer, poc, puffer, mbinfo)], neueste zuerst
+    bild = -1; offset = 0; vorher_fn = 0; nr_slice = 0; gleich_alle = 0; bilder_n = 0
+    akt = None
+    def bild_fertig():
+        nonlocal gleich_alle, bilder_n
+        if akt is None:
+            return
+        nr, poc, a, mb, ref = akt
+        afd = struct.unpack_from('<i', a[2])[0]
+        dmabuf_sync(afd, False)
+        daten = bytes(a[1][0:bildbytes])
+        dmabuf_sync(afd, True)
+        open('/root/eigen_%03d.nv12' % nr, 'wb').write(daten)
+        refd = '/srv/vsp-android/test/aus_hw/bild_%03d.nv12' % nr
+        vgl = '-'
+        if os.path.exists(refd):
+            r = open(refd, 'rb').read()[:len(daten)]
+            vgl = 'BITGLEICH' if r == daten else '%d/%d gleich' % (sum(1 for u, q in zip(daten, r) if u == q), len(daten))
+            gleich_alle += r == daten
+        bilder_n += 1
+        print('Bild %d (POC %d): %s' % (nr, poc, vgl))
+        if ref:
+            speicher.insert(0, (nr % 63, poc, a, mb))
+            del speicher[sps['nref']:]
+
+    for x in sl:
+        if x['fm'] == 0:                        # neues Bild
+            bild_fertig()
+            if x['t'] == 5:
+                speicher.clear(); offset = 0
+            elif x['fn'] < vorher_fn:
+                offset += 1 << sps['fn']
+            vorher_fn = x['fn']
+            bild += 1; nr_slice = 0
+            poc = 2 * (offset + x['fn']) - (0 if x['ref'] else 1)
+            akt = (bild, poc, neu(seite(bildbytes), b'\x55'), neu(mbinfo_gr, b'\x00'), x['ref'])
+        _, poc, a, mb, _ = akt
+        sc = x['b'] - x['a']
+        sgr = max(64 << 10, seite(x['e'] - x['a'] + 0x1000))   # wie nachspielen: 64 KB
+        strom = neu(sgr, b'\x00', d[x['a']:x['e']] + b'\0\0\0\1')
+        liste = [(n, rp) for n, rp, _, _ in speicher[:x['nact']]] if x['st'] == 0 else []
+        ioctl(fd, VSP_RESET)
+        reg.w(0x04, 0xb)
+        reg.w(GLB + 0x10, 0xd0)
+        reg.w(GLB + 0x28, 0)
+        reg.w(GLB + 0x20, 4)
+        ok = bitleser(strom, sgr, sc, x['kopf'])
+        for i, w in enumerate(tab):
+            reg.w(0x3000 + 4 * i, w)
+        reg.w(GLB + 0x28, 0)
+        reg.w(GLB + 0x88, a[0] >> 4)
+        reg.w(GLB + 0x8c, (a[0] + groesse_y) >> 4)
+        reg.w(GLB + 0x90, mb[0] >> 4)
+        for i in range(64):                     # alle 64 Plaetze wie die Bibliothek
+            if x['st'] == 0 and i < len(speicher):
+                _, _, ra, rmb = speicher[i]
+                y, u, m_ = ra[0] >> 4, (ra[0] + groesse_y) >> 4, rmb[0] >> 4
+            else:
+                y, u, m_ = platz
+            reg.w(0x2400 + 4 * i, y); reg.w(0x2500 + 4 * i, u); reg.w(0x2600 + 4 * i, m_)
+        for o, v in slice_register(sps, x, nr_slice, poc, liste, len(speicher)).items():
+            reg.w(o, v)
+        reg.w(GLB + 0x08, 0x7ff); reg.w(GLB + 0x04, 0x1035); reg.w(0xa0, 0xff)
+        reg.w(GLB + 0x38, 0xffffffff); reg.w(GLB + 0x28, 1); reg.w(GLB + 0x30, 0xa)
+        status = ctypes.c_uint32(0)
+        try:
+            ioctl(fd, VSP_COMPLETE, ctypes.addressof(status))
+            irq = 'Interrupt'
+        except OSError:
+            irq = 'KEIN Interrupt'
+        print('  Bild %d Slice %d (%s, SC %d, Kopf %d Bit): %s, %s, Status %#x, Ende-MB %#x' % (
+            bild, nr_slice, 'P' if x['st'] == 0 else 'I', sc, x['kopf'],
+            getattr(bitleser, 'info', '') if ok else 'Startcode NICHT gefunden',
+            irq, status.value, reg.r(GLB + 0x120)))
+        reg.w(0xa0, 0); reg.w(GLB + 0x04, 0); reg.w(GLB + 0x08, 0x1fff); reg.w(0xa4, 0xff); reg.w(GLB + 0x28, 0)
+        nr_slice += 1
+    bild_fertig()
+    print('ERGEBNIS: %d von %d Bildern bitgleich (alle Register selbst berechnet)' % (gleich_alle, bilder_n))
     print('Zustand: %s -> %s' % (zustand(reg), bus_frei(reg, fd)))
     for p in puffer:
         ioctl(fd, VSP_FREE_IOVA, ctypes.addressof(p[3]))
@@ -927,8 +1248,8 @@ def lesetest(reg, fd):
 def main():
     befehl = sys.argv[1] if len(sys.argv) > 1 else ''
     if befehl not in ('karte', 'lesetest', 'wie_bib', 'ueberlauf', 'abstand', 'bits', 'zweimal',
-                      'satzende', 'springen', 'wiedergabe', 'nachspielen'):
-        sys.exit('Aufruf: vsp_forscher.py karte|lesetest|wie_bib|ueberlauf|abstand|bits|zweimal|satzende|springen|wiedergabe|nachspielen')
+                      'satzende', 'springen', 'wiedergabe', 'nachspielen', 'eigen'):
+        sys.exit('Aufruf: vsp_forscher.py karte|lesetest|wie_bib|ueberlauf|abstand|bits|zweimal|satzende|springen|wiedergabe|nachspielen|eigen')
     fd = os.open(GERAET, os.O_RDWR)
     ioctl(fd, VSP_ACQUAIRE)
     ioctl(fd, VSP_ENABLE)
@@ -936,6 +1257,12 @@ def main():
         reg = Register(fd)
         if befehl == 'karte':
             karte(reg)
+        elif befehl == 'eigen':
+            print('Ruhezustand: %s' % zustand(reg))
+            arg = sys.argv[2:]
+            eigen(reg, fd, arg[0] if arg else '/root/slicekopf/v_grund.h264',
+                  int(arg[1]) if len(arg) > 2 else 176, int(arg[2]) if len(arg) > 2 else 144,
+                  arg[3] if len(arg) > 3 else '/srv/vsp-android/test/spur.txt')
         elif befehl == 'nachspielen':
             print('Ruhezustand: %s' % zustand(reg))
             nachspielen(reg, fd, sys.argv[2] if len(sys.argv) > 2 else '/root/slicekopf/v_grund.h264',
