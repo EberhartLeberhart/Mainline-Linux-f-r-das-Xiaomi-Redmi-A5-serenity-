@@ -23,7 +23,16 @@
  * NAL-Einheit noch die Meldungen der Bibliothek aus (Bildschirmausgabe ueber
  * SSH wuerde die Messung verfaelschen). Am Ende eine Zusammenfassung:
  * Bilder, Zeit je Bild (Mittel, kleinste, groesste) und Bilder je Sekunde.
+ *
+ * Schreibspur (VSP_SPUR=Datei): Das Programm biegt mmap/munmap/ioctl der
+ * Bibliothek in deren Sprungtabelle (GOT) auf eigene Funktionen um. Bildet die Bibliothek die VSP-Register ab, bekommt sie einen
+ * gesperrten Speicherbereich; jeder Zugriff darauf loest SIGSEGV aus, der
+ * Behandler fuehrt ihn auf den echten Registern aus und schreibt
+ * Art/Versatz/Wert ins Protokoll (auch Register, die sich nicht zuruecklesen
+ * lassen). ioctl-Aufrufe auf /dev/sprd_vsp stehen als Markierungen dazwischen.
+ * Zeilen: "W 01028 00000001", "R 0100c 00000000", "I 6d08 0".
  */
+#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdarg.h>
 #include <errno.h>
@@ -37,6 +46,257 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <signal.h>
+#include <ucontext.h>
+#include <sys/syscall.h>
+#include <link.h>
+#include <elf.h>
+
+/* --- Schreibspur: Registerzugriffe der Bibliothek mitschreiben --- */
+#ifndef SPUR_GERAET
+#define SPUR_GERAET "/dev/sprd_vsp"
+#endif
+static int spur_an = -1;			/* -1 = noch nicht geprueft */
+static volatile uint8_t *spur_echt;		/* echte Register */
+static uint8_t *spur_falsch;			/* gesperrter Bereich fuer die Bibliothek */
+static size_t spur_len;
+static int spur_fd = -1;
+struct spur_e { uint32_t art_off; uint64_t wert; };
+#define SPUR_MAX (1u << 21)
+static struct spur_e *spur;
+static uint32_t spur_n, spur_unbekannt;
+
+static void spur_merken(char art, uint32_t off, uint64_t wert)
+{
+	if (spur && spur_n < SPUR_MAX) {
+		spur[spur_n].art_off = ((uint32_t)art << 24) | (off & 0xffffff);
+		spur[spur_n].wert = wert;
+		spur_n++;
+	}
+}
+
+static int ist_vsp(int fd)
+{
+	struct stat a, b;
+	return fd >= 0 && fstat(fd, &a) == 0 && S_ISCHR(a.st_mode) &&
+	       stat(SPUR_GERAET, &b) == 0 && a.st_rdev == b.st_rdev;
+}
+
+/* Lade-/Speicherbefehl (AArch64, Ganzzahl) auf dem gesperrten Bereich nachmachen */
+static void spur_behandler(int sig, siginfo_t *si, void *kontext)
+{
+	ucontext_t *uc = kontext;
+	uint64_t *x = (uint64_t *)uc->uc_mcontext.regs;
+	uint8_t *fa = (uint8_t *)si->si_addr;
+	uint32_t ins, groesse, opc, rt, off;
+	volatile uint8_t *e;
+	uint64_t v = 0;
+
+	(void)sig;
+	if (!spur_falsch || fa < spur_falsch || fa >= spur_falsch + spur_len)
+		goto fremd;
+	ins = *(uint32_t *)uc->uc_mcontext.pc;
+	if (((ins >> 27) & 7) != 7 || ((ins >> 26) & 1))
+		goto unbekannt;				/* kein Ganzzahl-Lade/Speicherbefehl */
+	groesse = ins >> 30;
+	opc = (ins >> 22) & 3;
+	rt = ins & 31;
+	if (((ins >> 24) & 3) == 1) {
+		/* vorzeichenloser Versatz */
+	} else if (((ins >> 24) & 3) == 0) {
+		uint32_t art = (ins >> 10) & 3, rn = (ins >> 5) & 31;
+		int64_t imm9 = ((int64_t)(((ins >> 12) & 0x1ff) << 23)) >> 23;
+
+		if ((ins >> 21) & 1) {
+			if (art != 2)
+				goto unbekannt;			/* Registerversatz */
+		} else if (art == 1 || art == 3) {	/* nach-/vorindiziert: Basis nachfuehren */
+			if (rn == 31)
+				goto unbekannt;
+			x[rn] = (uint64_t)(uintptr_t)fa + (art == 1 ? imm9 : 0);
+		} else if (art != 0) {
+			goto unbekannt;
+		}
+	} else {
+		goto unbekannt;
+	}
+	off = (uint32_t)(fa - spur_falsch);
+	e = spur_echt + off;
+	if (opc == 0) {					/* speichern */
+		v = rt == 31 ? 0 : x[rt];
+		switch (groesse) {
+		case 0: *(volatile uint8_t *)e = (uint8_t)v; v &= 0xff; break;
+		case 1: *(volatile uint16_t *)e = (uint16_t)v; v &= 0xffff; break;
+		case 2: *(volatile uint32_t *)e = (uint32_t)v; v &= 0xffffffff; break;
+		default: *(volatile uint64_t *)e = v; break;
+		}
+		spur_merken('W', off, v);
+	} else {					/* laden (opc 2/3: mit Vorzeichen) */
+		switch (groesse) {
+		case 0: v = *(volatile uint8_t *)e; if (opc >= 2) v = (uint64_t)(int64_t)(int8_t)v; break;
+		case 1: v = *(volatile uint16_t *)e; if (opc >= 2) v = (uint64_t)(int64_t)(int16_t)v; break;
+		case 2: v = *(volatile uint32_t *)e; if (opc >= 2) v = (uint64_t)(int64_t)(int32_t)v; break;
+		default: v = *(volatile uint64_t *)e; break;
+		}
+		if (opc == 3)
+			v &= 0xffffffff;
+		if (rt != 31)
+			x[rt] = v;
+		spur_merken('R', off, v);
+	}
+	uc->uc_mcontext.pc += 4;
+	return;
+unbekannt:
+	spur_unbekannt++;
+	spur_merken('?', (uint32_t)(fa - spur_falsch), ins);
+fremd:
+	signal(SIGSEGV, SIG_DFL);			/* echter Fehler: beim Wiederholen abstuerzen */
+}
+
+static void spur_pruefen(void)
+{
+	struct sigaction sa;
+
+	if (spur_an >= 0)
+		return;
+	spur_an = getenv("VSP_SPUR") != NULL;
+	if (!spur_an)
+		return;
+	fprintf(stderr, "SPUR: an, Ziel %s\n", getenv("VSP_SPUR"));
+	spur = (struct spur_e *)syscall(__NR_mmap, NULL, SPUR_MAX * sizeof(*spur),
+					PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = spur_behandler;
+	sa.sa_flags = SA_SIGINFO;
+	sigaction(SIGSEGV, &sa, NULL);
+}
+
+static void *spur_mmap(void *adr, size_t len, int prot, int flags, int fd, off_t off)
+{
+	void *r = (void *)syscall(__NR_mmap, adr, len, prot, flags, fd, off);
+
+	spur_pruefen();
+	if (spur_an && r != MAP_FAILED && !spur_falsch && ist_vsp(fd)) {
+		spur_echt = r;
+		spur_len = len;
+		spur_fd = fd;
+		spur_falsch = (uint8_t *)syscall(__NR_mmap, NULL, len, PROT_NONE,
+						 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		fprintf(stderr, "SPUR: Register %p (%zu Bytes) -> gesperrt %p\n", r, len, spur_falsch);
+		return spur_falsch;
+	}
+	return r;
+}
+
+static int spur_munmap(void *adr, size_t len)
+{
+	if (spur_falsch && adr == spur_falsch) {
+		syscall(__NR_munmap, (void *)spur_echt, spur_len);
+		spur_falsch = NULL;
+	}
+	return (int)syscall(__NR_munmap, adr, len);
+}
+
+static int spur_ioctl(int fd, unsigned long anf, ...)
+{
+	va_list ap;
+	void *arg;
+	long r;
+
+	va_start(ap, anf);
+	arg = va_arg(ap, void *);
+	va_end(ap);
+	r = syscall(__NR_ioctl, fd, anf, arg);
+	if (spur_an > 0 && fd == spur_fd)
+		spur_merken('I', (uint32_t)anf & 0xffff, (uint64_t)r);
+	return (int)r;
+}
+
+/*
+ * PLT-Haken: in der Sprungtabelle (GOT) der geladenen Bibliothek mmap/munmap/ioctl auf unsere
+ * Funktionen umbiegen. Noetig unter Android: der Linker bindet die versionierten libc-Symbole
+ * der Bibliothek (mmap@LIBC) nicht an gleichnamige Funktionen des Programms.
+ */
+struct haken_such { const char *teil; int gesetzt; };
+
+static uintptr_t haken_adr(uintptr_t basis, uintptr_t wert)
+{
+	return wert < basis ? basis + wert : wert;	/* glibc traegt Adressen schon versetzt ein, bionic nicht */
+}
+
+static int haken_eins(struct dl_phdr_info *info, size_t groesse, void *daten)
+{
+	struct haken_such *s = daten;
+	const ElfW(Dyn) *dyn = NULL;
+	const ElfW(Sym) *sym = NULL;
+	const char *str = NULL;
+	const ElfW(Rela) *rel = NULL;
+	size_t relgr = 0, i;
+	int k;
+
+	(void)groesse;
+	if (!info->dlpi_name || !strstr(info->dlpi_name, s->teil))
+		return 0;
+	for (k = 0; k < info->dlpi_phnum; k++)
+		if (info->dlpi_phdr[k].p_type == PT_DYNAMIC)
+			dyn = (const ElfW(Dyn) *)(info->dlpi_addr + info->dlpi_phdr[k].p_vaddr);
+	for (; dyn && dyn->d_tag != DT_NULL; dyn++) {
+		if (dyn->d_tag == DT_SYMTAB)
+			sym = (const ElfW(Sym) *)haken_adr(info->dlpi_addr, dyn->d_un.d_ptr);
+		else if (dyn->d_tag == DT_STRTAB)
+			str = (const char *)haken_adr(info->dlpi_addr, dyn->d_un.d_ptr);
+		else if (dyn->d_tag == DT_JMPREL)
+			rel = (const ElfW(Rela) *)haken_adr(info->dlpi_addr, dyn->d_un.d_ptr);
+		else if (dyn->d_tag == DT_PLTRELSZ)
+			relgr = dyn->d_un.d_val;
+	}
+	if (!sym || !str || !rel)
+		return 0;
+	for (i = 0; i < relgr / sizeof(*rel); i++) {
+		const char *n = str + sym[ELF64_R_SYM(rel[i].r_info)].st_name;
+		void *ziel = NULL;
+		uintptr_t *slot = (uintptr_t *)(info->dlpi_addr + rel[i].r_offset);
+		uintptr_t seite = (uintptr_t)slot & ~(uintptr_t)4095;
+
+		if (!strcmp(n, "mmap") || !strcmp(n, "mmap64"))
+			ziel = (void *)spur_mmap;
+		else if (!strcmp(n, "munmap"))
+			ziel = (void *)spur_munmap;
+		else if (!strcmp(n, "ioctl"))
+			ziel = (void *)spur_ioctl;
+		if (!ziel)
+			continue;
+		syscall(__NR_mprotect, (void *)seite, 4096, PROT_READ | PROT_WRITE);
+		*slot = (uintptr_t)ziel;
+		s->gesetzt++;
+	}
+	fprintf(stderr, "SPUR: %s: %d Eintraege umgebogen\n", info->dlpi_name, s->gesetzt);
+	return 1;
+}
+
+static void spur_haken(const char *teil)
+{
+	struct haken_such s = { teil, 0 };
+
+	spur_pruefen();
+	if (spur_an > 0)
+		dl_iterate_phdr(haken_eins, &s);
+}
+
+static void spur_schreiben(void)
+{
+	const char *pfad = getenv("VSP_SPUR");
+	FILE *f;
+	uint32_t i;
+
+	if (!spur || !pfad || !(f = fopen(pfad, "w")))
+		return;
+	for (i = 0; i < spur_n; i++)
+		fprintf(f, "%c %05x %08llx\n", spur[i].art_off >> 24, spur[i].art_off & 0xffffff,
+			(unsigned long long)spur[i].wert);
+	fclose(f);
+	fprintf(stderr, "SPUR: %u Eintraege (%u unbekannte Befehle) -> %s\n", spur_n, spur_unbekannt, pfad);
+}
 
 /* --- dma-buf-Heap (linux/dma-heap.h, linux/dma-buf.h) --- */
 struct heap_alloc { uint64_t len; uint32_t fd; uint32_t fd_flags; uint64_t heap_flags; };
@@ -487,6 +747,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, "dlopen: %s\n", dlerror());
 		return 1;
 	}
+	spur_haken(strrchr(argv[1], '/') ? strrchr(argv[1], '/') + 1 : argv[1]);
 	HOLE(H264DecInit);
 	HOLE(H264DecMemInit);
 	HOLE(H264DecDecode);
@@ -645,5 +906,6 @@ weiter:
 		       "Schleife gesamt %.0f ms = %.1f Bilder/s; %lu Meldungen der Bibliothek\n",
 		       hw ? "hw" : "sw", breite, hoehe, bilder_dek, summe / bilder_dek, kleinste, groesste,
 		       1000.0 * bilder_dek / summe, t, 1000.0 * bilder_dek / t, log_zeilen);
+	spur_schreiben();
 	return 0;
 }
