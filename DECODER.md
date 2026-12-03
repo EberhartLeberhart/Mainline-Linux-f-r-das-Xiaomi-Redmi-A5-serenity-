@@ -668,3 +668,33 @@ Startcode fehlt das letzte Byte und damit die letzten Makroblöcke. Eine Vermutu
 
 **Nächste Schritte:** P-Bilder nachspielen (Referenzliste, mbinfo), dann die Spur auf verstandene Register
 kürzen und die Tabelle aus der H.264-Norm selbst erzeugen – Grundlage für den eigenen V4L2-Treiber.
+
+## 03.12. nachts: alle Register selbst berechnet – 720p 30/30 bitgleich
+
+`vsp_forscher.py eigen VIDEO BREITE HOEHE SPUR` dekodiert ein ganzes Video ohne die Android-Bibliothek
+**und ohne ihre Registerwerte**. SPS, PPS und Slice-Kopf werden selbst gelesen, alle Register daraus
+berechnet (`slice_register`). Aus der privaten Spur kommt nur noch die Tabelle +0x3000 (72 Wörter,
+in allen Bildern gleich).
+
+| Prüfung | Ergebnis |
+|---|---|
+| Generator gegen 6 Spuren (176×144 mit 1/4/9 Slices, CRF, Deblocking, 720p) | 4940 Werte in 190 Slices, 0 Abweichungen |
+| `eigen` gegen `nachspielen`, v_grund 176×144 | 10/10 Bilder byte-gleich |
+| `eigen` gegen Android-Ausgabe, k720 1280×720 | **30/30 bitgleich** ✅ |
+
+Erkenntnisse:
+
+- **POC (Typ 2):** `POC = 2·(FrameNumOffset + frame_num)` (−1 für Nicht-Referenzbilder);
+  FrameNumOffset wächst um MaxFrameNum = 2^log2_max_frame_num, wenn frame_num kleiner wird
+  (Norm 8.2.1.3). Bei k720 läuft frame_num nach 15 über, die Bibliothek zählt POC 32, 34 … weiter ✅
+- **Referenznummern in 0x1068:** frei wählbar (6 Bit, 0x3f = leer); die Bibliothek vergibt sie aus
+  ihrem Pufferbestand neu, wenn ein Bild aus dem Speicher fällt. Wichtig ist nur, dass ein Bild seine
+  Nummer behält, solange es Referenz ist, und dass die Plätze 0x2400/0x2500/0x2600 + 4·Nummer
+  auf seine Puffer zeigen. Wir nehmen Bildnummer mod 63 ✅
+- **Referenzplätze:** alle 64 Plätze schreiben (unbenutzte auf den Platzhalter).
+- **Bitleser:** nach dem Umschalten in den Lesemodus `bsm_bereit` abwarten, dann erst NAL-Kopf +
+  Slice-Kopf überspringen.
+- Stolperfalle beim Test: `aus_hw/` enthält immer die Android-Ausgabe des **zuletzt** aufgezeichneten
+  Videos (dort zuletzt k720) – ein Vergleich gegen falsche Referenzbilder sieht aus wie Müll (~5 %).
+
+Offen: Tabelle +0x3000 aus der Norm erzeugen, dann ist die Spur ganz überflüssig; danach V4L2-Treiber.
