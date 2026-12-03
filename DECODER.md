@@ -698,3 +698,29 @@ Erkenntnisse:
   Videos (dort zuletzt k720) – ein Vergleich gegen falsche Referenzbilder sieht aus wie Müll (~5 %).
 
 Offen: Tabelle +0x3000 aus der Norm erzeugen, dann ist die Spur ganz überflüssig; danach V4L2-Treiber.
+
+## 03.12. nachts (2): Tabelle +0x3000 aus der Norm – Decoder komplett ohne Android
+
+Die 72 Wörter bei +0x3000 sind die **coeff_token-Tabelle von CAVLC** (H.264 Tabelle 9-5). Jedes
+Wort enthält 4 Bytes, jedes Byte ist `TrailingOnes << 6 | TotalCoeff` (0 = leer bzw. 0/0):
+
+| Byte | nC-Bereich | Aufbau |
+|---|---|---|
+| 0 | nC ≥ 8 | feste 6-Bit-Codes, Platz = (TotalCoeff−1)·4 + TrailingOnes |
+| 1 | 4 ≤ nC < 8 | VLC, gruppiert nach Zahl der führenden Nullen |
+| 2 | 2 ≤ nC < 4 | ebenso |
+| 3 | 0 ≤ nC < 2 | ebenso |
+
+VLC-Gruppen: je Zahl führender Nullen liest die Hardware k Bits nach der ersten 1
+(k = längster Code der Gruppe − Nullen − 1). Die Gruppe hat 2^k Plätze, kürzere Codes stehen
+mehrfach darin, und sie beginnt auf einem Vielfachen von 2^k (dazwischen bleiben Lücken frei).
+
+`cavlc_tabelle()` in `vsp_forscher.py` erzeugt die Tabelle aus den Codewörtern der Norm. Sie ist
+gleich allen 90 aufgezeichneten Tabellen aus 6 Spuren.
+
+| Prüfung | Ergebnis |
+|---|---|
+| k720 1280×720, 30 Bilder, **ohne Spur**: Register **und** Tabelle selbst berechnet | **30/30 bitgleich** ✅ |
+
+Damit braucht der VSP-H.264-Decoder (Baseline/CAVLC, I und P) nichts mehr von Android.
+Nächster Schritt: V4L2-Stateless-Treiber (`V4L2_PIX_FMT_H264_SLICE`).

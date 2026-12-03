@@ -35,8 +35,9 @@
 #                                adressen und ioctls. Ergebnis /root/wiedergabe.nv12 + Vergleich
 #   vsp_forscher.py eigen [VIDEO] [BREITE HOEHE] [SPUR]
 #                                ganzes Video OHNE Bibliothek UND ohne ihre Registerwerte: alle Register aus
-#                                SPS/PPS/Slice-Kopf selbst berechnet (DECODER.md 03.12.); aus der privaten
-#                                Spur kommt nur noch die Tabelle +0x3000. Vergleich mit aus_hw/bild_NNN.nv12
+#                                SPS/PPS/Slice-Kopf, die Tabelle +0x3000 aus der Norm (DECODER.md 03.12.).
+#                                SPUR ist freiwillig und dient nur zum Gegenpruefen der Tabelle.
+#                                Vergleich mit aus_hw/bild_NNN.nv12
 #   vsp_forscher.py abstand      Gegenprobe: Testpuffer weit weg vom Fensterende (Fuellpuffer davor)
 #   vsp_forscher.py wie_bib      Einstellung wie die Android-Bibliothek (Mitschnitt 29.11.), drei Varianten:
 #                                IOMMU an / IOMMU aus (physisch) / IOMMU an mit Bypass ausserhalb des Fensters;
@@ -898,6 +899,99 @@ def nachspielen(reg, fd, video, spurdatei, anzahl=10):
         p[1].close()
 
 
+# coeff_token, H.264 Tabelle 9-5: je nC-Bereich eine Zeile je TotalCoeff 0..16,
+# darin die Codewoerter fuer TrailingOnes 0..3 ('-' = gibt es nicht)
+COEFF_TOKEN = (
+    (  # 0 <= nC < 2
+        '1 - - -',
+        '000101 01 - -',
+        '00000111 000100 001 -',
+        '000000111 00000110 0000101 00011',
+        '0000000111 000000110 00000101 000011',
+        '00000000111 0000000110 000000101 0000100',
+        '0000000001111 00000000110 0000000101 00000100',
+        '0000000001011 0000000001110 00000000101 000000100',
+        '0000000001000 0000000001010 0000000001101 0000000100',
+        '00000000001111 00000000001110 0000000001001 00000000100',
+        '00000000001011 00000000001010 00000000001101 0000000001100',
+        '000000000001111 000000000001110 00000000001001 00000000001100',
+        '000000000001011 000000000001010 000000000001101 00000000001000',
+        '0000000000001111 000000000000001 000000000001001 000000000001100',
+        '0000000000001011 0000000000001110 0000000000001101 000000000001000',
+        '0000000000000111 0000000000001010 0000000000001001 0000000000001100',
+        '0000000000000100 0000000000000110 0000000000000101 0000000000001000',
+    ),
+    (  # 2 <= nC < 4
+        '11 - - -',
+        '001011 10 - -',
+        '000111 00111 011 -',
+        '0000111 001010 001001 0101',
+        '00000111 000110 000101 0100',
+        '00000100 0000110 0000101 00110',
+        '000000111 00000110 00000101 001000',
+        '00000001111 000000110 000000101 000100',
+        '00000001011 00000001110 00000001101 0000100',
+        '000000001111 00000001010 00000001001 000000100',
+        '000000001011 000000001110 000000001101 00000001100',
+        '000000001000 000000001010 000000001001 00000001000',
+        '0000000001111 0000000001110 0000000001101 000000001100',
+        '0000000001011 0000000001010 0000000001001 0000000001100',
+        '0000000000111 00000000001011 0000000000110 0000000001000',
+        '00000000001001 00000000001000 00000000001010 0000000000001',
+        '00000000000111 00000000000110 00000000000101 00000000000100',
+    ),
+    (  # 4 <= nC < 8
+        '1111 - - -',
+        '001111 1110 - -',
+        '001011 01111 1101 -',
+        '001000 01100 01110 1100',
+        '0001111 01010 01011 1011',
+        '0001011 01000 01001 1010',
+        '0001001 001110 001101 1001',
+        '0001000 001010 001001 1000',
+        '00001111 0001110 0001101 01101',
+        '00001011 00001110 0001010 001100',
+        '000001111 00001010 00001101 0001100',
+        '000001011 000001110 00001001 00001100',
+        '000001000 000001010 000001101 00001000',
+        '0000001101 000000111 000001001 000001100',
+        '0000001001 0000001100 0000001011 0000001010',
+        '0000000101 0000001000 0000000111 0000000110',
+        '0000000001 0000000100 0000000011 0000000010',
+    ),
+)
+
+
+def cavlc_tabelle():
+    """Die 72 Woerter fuer +0x3000 aus der Norm (DECODER.md 03.12. nachts): je Wort 4 Bytes
+    (TrailingOnes << 6 | TotalCoeff); Byte 0 = nC >= 8 (feste 6-Bit-Codes, Platz = (TC-1)*4 + T1),
+    Byte 1/2/3 = VLC fuer 4<=nC<8 / 2<=nC<4 / 0<=nC<2. Die VLC-Tabellen sind nach Zahl der
+    fuehrenden Nullen gruppiert; eine Gruppe liest k Bits nach der ersten 1 (k = laengster Code der
+    Gruppe), hat 2^k Plaetze (kuerzere Codes mehrfach) und beginnt auf einem Vielfachen von 2^k."""
+    def vlc(zeilen):
+        codes = {}
+        for tc, z in enumerate(zeilen):
+            for t1, c in enumerate(z.split()):
+                if c != '-':
+                    codes[c] = (t1 << 6) | tc
+        aus = []
+        for lz in sorted({c.index('1') for c in codes}):
+            gruppe = {c[lz + 1:]: v for c, v in codes.items() if c.index('1') == lz}
+            k = max(len(s) for s in gruppe)
+            while len(aus) % (1 << k):
+                aus.append(0)
+            for i in range(1 << k):
+                rest = format(i, '0%db' % k) if k else ''
+                aus.append(next((v for s, v in gruppe.items() if rest.startswith(s)), 0))
+        return aus + [0] * (72 - len(aus))
+    flc = [0] * 72
+    for tc in range(1, 17):
+        for t1 in range(min(tc, 3) + 1):
+            flc[(tc - 1) * 4 + t1] = (t1 << 6) | tc
+    b1, b2, b3 = vlc(COEFF_TOKEN[2]), vlc(COEFF_TOKEN[1]), vlc(COEFF_TOKEN[0])
+    return [flc[i] | b1[i] << 8 | b2[i] << 16 | b3[i] << 24 for i in range(72)]
+
+
 def strom_lesen(d):
     """SPS, PPS und je Slice: Startcode-Laenge, Nutzdaten, Kopffelder, Kopflaenge (Baseline, POC-Typ 2)."""
     sps, pps, aus = {}, {}, []
@@ -989,15 +1083,17 @@ def slice_register(sps, x, slice_nr, poc, liste, im_speicher):
 def eigen(reg, fd, video, breite, hoehe, spurdatei):
     d = open(video, 'rb').read()
     sps, pps, sl = strom_lesen(d)
-    tab = [v for t, o, v in spur_lesen(spurdatei) if t == 'W' and 0x3000 <= o < 0x3120][:0x48]
-    if len(tab) != 0x48:
-        sys.exit('Tabelle: %d statt 72 Woerter in %s' % (len(tab), spurdatei))
+    tab = cavlc_tabelle()
+    quelle = 'aus der Norm berechnet'
+    if spurdatei and os.path.exists(spurdatei):   # nur zur Kontrolle, gebraucht wird die Spur nicht mehr
+        alt = [v for t, o, v in spur_lesen(spurdatei) if t == 'W' and 0x3000 <= o < 0x3120][:0x48]
+        quelle += ', gleich der Spur' if alt == tab else ', ABWEICHUNG zur Spur'
     groesse_y = breite * hoehe
     bildbytes = groesse_y * 3 // 2
     if sps['wmb'] * 16 != breite or sps['hmb'] * 16 != hoehe:
         print('Achtung: Video %dx%d, angegeben %dx%d' % (sps['wmb'] * 16, sps['hmb'] * 16, breite, hoehe))
-    print('Video: %d Slices, %dx%d Makrobloecke, %d Referenzen; Tabelle 72 Woerter aus der Spur' % (
-        len(sl), sps['wmb'], sps['hmb'], sps['nref']))
+    print('Video: %d Slices, %dx%d Makrobloecke, %d Referenzen; Tabelle %s' % (
+        len(sl), sps['wmb'], sps['hmb'], sps['nref'], quelle))
     heap = os.open('/dev/dma_heap/system', os.O_RDWR)
     puffer = []
     def neu(groesse, fuell, kopfdaten=b''):
@@ -1132,7 +1228,7 @@ def eigen(reg, fd, video, breite, hoehe, spurdatei):
         reg.w(0xa0, 0); reg.w(GLB + 0x04, 0); reg.w(GLB + 0x08, 0x1fff); reg.w(0xa4, 0xff); reg.w(GLB + 0x28, 0)
         nr_slice += 1
     bild_fertig()
-    print('ERGEBNIS: %d von %d Bildern bitgleich (alle Register selbst berechnet)' % (gleich_alle, bilder_n))
+    print('ERGEBNIS: %d von %d Bildern bitgleich (alle Register und Tabelle selbst berechnet)' % (gleich_alle, bilder_n))
     print('Zustand: %s -> %s' % (zustand(reg), bus_frei(reg, fd)))
     for p in puffer:
         ioctl(fd, VSP_FREE_IOVA, ctypes.addressof(p[3]))
@@ -1262,7 +1358,7 @@ def main():
             arg = sys.argv[2:]
             eigen(reg, fd, arg[0] if arg else '/root/slicekopf/v_grund.h264',
                   int(arg[1]) if len(arg) > 2 else 176, int(arg[2]) if len(arg) > 2 else 144,
-                  arg[3] if len(arg) > 3 else '/srv/vsp-android/test/spur.txt')
+                  arg[3] if len(arg) > 3 else '')
         elif befehl == 'nachspielen':
             print('Ruhezustand: %s' % zustand(reg))
             nachspielen(reg, fd, sys.argv[2] if len(sys.argv) > 2 else '/root/slicekopf/v_grund.h264',
