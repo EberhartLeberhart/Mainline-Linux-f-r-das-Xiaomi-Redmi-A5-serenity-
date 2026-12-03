@@ -662,9 +662,38 @@ der Bibliothek.** Weg dorthin:
 | Spur nachspielen, Startcode 4 Bytes | 97 von 99 Makroblöcken, alles Dekodierte bitgleich |
 | Spur nachspielen, **Startcode 3 Bytes wie im Video** | **99/99, bitgleich** ✅ |
 
-Die Slice-Länge `0x1034` (hier `0xb30`) gilt also ab dem Ende eines **3-Byte**-Startcodes; mit einem 4-Byte-
-Startcode fehlt das letzte Byte und damit die letzten Makroblöcke. Eine Vermutung war falsch: Im Lesemodus
-überspringt der Bitleser den Startcode **nicht** selbst (erstes Byte bleibt `0x00`).
+~~Die Slice-Länge `0x1034` gilt also ab dem Ende eines 3-Byte-Startcodes~~ – **überholt am selben Abend**
+(siehe unten): Entscheidend ist die zweite Startcode-Suche der Bibliothek; sie liefert das Datenende.
 
 **Nächste Schritte:** P-Bilder nachspielen (Referenzliste, mbinfo), dann die Spur auf verstandene Register
 kürzen und die Tabelle aus der H.264-Norm selbst erzeugen – Grundlage für den eigenen V4L2-Treiber.
+
+## 03.12. abends: Ganzes Video ohne Bibliothek – 10/10 bitgleich
+
+**Alle 10 Bilder des Grundvideos (1 I-Bild, 9 P-Bilder) dekodiert der VSP ohne Android-Bibliothek bitgleich.**
+`vsp_forscher.py nachspielen` spielt jetzt alle Bilder der Spur nach: je Bild eigener Ausgabe- und mbinfo-Puffer
+(Zuordnung zu den Puffern der Bibliothek aus der Spur, auch für die Referenzliste), Kopflänge je Slice selbst
+berechnet (I 24 Bit, P 19/21/18 Bit), Startcode wie im Video.
+
+| Versuch | Ergebnis |
+|---|---|
+| eine Suche, Kopf überspringen | I-Bild bitgleich; P-Bilder Zeilen 0–6 bitgleich, **letzte Makroblock-Zeile fehlt** |
+| Startcode wie im Video (I 3, P 4 Byte) | unverändert – Vermutung widerlegt |
+| **Bitleser genau wie die Bibliothek** | **10/10 bitgleich** ✅ |
+
+**Der Bitleser-Ablauf der Bibliothek** (aus der Spur, jetzt nachgebaut):
+1. Suche ab Pufferanfang (`BSM+04 = 0xC0000000`), warten auf `BSM+0x1c` Bit 2.
+2. `BSM+04 = 0` (vorher/nachher warten, bis `BSM+0x18` Bit 27 frei ist).
+3. **Zweite Suche ab dem Startcode** (`BSM+04 = 0xC0000000 | Startcode-Länge`) → `BSM+0x38` = NAL-Länge bis zum
+   nächsten Startcode (`0xb30`, `0x71`, `0x9a` … gleich `0x1034`). **Damit kennt der Bitleser das Datenende.**
+4. `BSM+04 = 0`.
+5. Lesemodus ab dem NAL-Kopf (`BSM+04 = 0x80000000 | Startcode-Länge`); erstes Byte = NAL-Kopf (`0x65`/`0x41`),
+   dann NAL-Kopf + Slice-Kopf überspringen.
+
+Ohne die zweite Suche fehlte bei P-Bildern genau die letzte Zeile: dort stehen übersprungene Makroblöcke, deren
+Anzahl erst am Slice-Ende steht – ohne bekanntes Datenende hört die Hardware vorher auf. Beim I-Bild fiel das nicht
+auf. Die Erklärung „Lesemodus überspringt den Startcode nicht“ von heute Morgen ist damit aufgelöst: die Bibliothek
+startet den Lesemodus schlicht **hinter** dem Startcode.
+
+**Nächste Schritte:** die Spur auf verstandene Register kürzen; die Tabelle `+0x3000` aus der H.264-Norm erzeugen;
+dann ein eigener V4L2-Treiber (stateless), der genau diesen Ablauf je Slice ausführt.
