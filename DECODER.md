@@ -724,3 +724,42 @@ gleich allen 90 aufgezeichneten Tabellen aus 6 Spuren.
 
 Damit braucht der VSP-H.264-Decoder (Baseline/CAVLC, I und P) nichts mehr von Android.
 Nächster Schritt: V4L2-Stateless-Treiber (`V4L2_PIX_FMT_H264_SLICE`).
+
+## 03.–05.12.: V4L2-Stateless-Treiber `sprd-vsp-dec` (Kernel-Patches 0069, 0070) – läuft
+
+Der Ablauf von `vsp_forscher.py eigen` als Kerneltreiber:
+`drivers/media/platform/sprd/vsp/sprd-vsp-dec.c` (neben den Unisoc-Kameratreibern `camsys` und `isp`), Kconfig `VIDEO_SPRD_VSP`. Er bindet an
+`sprd,ums9230-vsp` wie der Forschungstreiber `redmi_vsp_drv`; es darf immer nur einer geladen sein.
+
+| Punkt | Umsetzung |
+|---|---|
+| Schnittstelle | V4L2 mem2mem, Request-API, `V4L2_PIX_FMT_H264_SLICE` → `NV12`, 16×16 bis 1920×1088 |
+| Modus | slice-basiert (`DECODE_MODE_SLICE_BASED`), Annex-B-Startcode; mehrere Slices je Bild über `V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF` |
+| Steuerungen | SPS, PPS, DECODE_PARAMS, SLICE_PARAMS; Profil Baseline/Constrained Baseline; CABAC, 8×8-Transformation, gewichtete Vorhersage, Halbbilder und Slice-Gruppen werden abgelehnt |
+| Tabelle +0x3000 | beim Laden aus Norm-Tabelle 9-5 berechnet (in C gegen die aufgezeichnete Tabelle geprüft: 72/72) |
+| Bitstrom | Slice wird in einen eigenen Puffer kopiert, dahinter `00 00 00 01` als Endmarke; NAL-Länge 0x1034 = BSM+0x38 nach der zweiten Suche (wie die Bibliothek) |
+| Referenzen | Liste 0 aus `ref_pic_list0`; Platz *i* (0x2400/0x2500/0x2600) = *i*-ter Listeneintrag; Nummern in 0x1068 = Puffernummer des Capture-Puffers (höchstens 32 Puffer) |
+| Makroblock-Puffer | je Capture-Puffer 128 Byte je Makroblock, vom Treiber angelegt |
+| Energie | Runtime-PM mit 500 ms Nachlauf; nach jedem Einschalten einmal die Grundeinstellung (Nullblöcke) |
+| Absicherung | Wachhund 1 s, Schutzzone am IOMMU-Fensterende wie im Forschungstreiber |
+
+**Ergebnis 05.12.:** GStreamer 1.24 (`v4l2slh264dec`) mit k720 (1280×720, 30 Bilder):
+**30/30 Bilder bitgleich** zur Android-Ausgabe ✅; `v4l2-compliance` 46/47.
+
+Erkenntnisse aus dem ersten Lauf (Patch 0070):
+
+- GStreamer setzt im Slice-Modus immer `PRED_WEIGHTS` (und `SCALING_MATRIX`, wenn der Strom eine
+  hat); fehlt die Steuerung, wird die ganze Anfrage abgelehnt („Driver did not accept the bitstream
+  parameters“). Beide sind jetzt angelegt, bei Baseline ungenutzt.
+- `header_bit_size` zählt das NAL-Kopfbyte mit (GStreamer: `8 * header_bytes + header_size`,
+  FFmpeg ebenso). Modulparameter `kopf_mit_nal` steht jetzt standardmäßig auf 1.
+
+Offene Punkte:
+
+- `v4l2-compliance`: 1 Fehler, noch nicht angesehen.
+- Bilder mit mehreren Slices (v_slices4/9) über V4L2 noch nicht getestet.
+- Mehr als 3 Referenzen (Listeneinträge 5+ in 0x106c…, POCs ab 0x120c) und eigene Listen-Umordnung
+  sind aus dem Muster abgeleitet, aber noch nicht gegen die Bibliothek geprüft.
+- POC 0x1050/54/58: bisher stets gleich; bei POC-Typ 0 mit getrennten Halbbild-POCs unbekannt.
+
+Test: `werkzeuge/handy/redmi-vsp-v4l2-test.sh [VIDEO] [REFERENZ-ORDNER]` (GStreamer `v4l2slh264dec`).

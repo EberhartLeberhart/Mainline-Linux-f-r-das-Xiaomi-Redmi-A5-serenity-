@@ -1,0 +1,50 @@
+From 06ebabefdc6c51999562e6796520da4988a8bc39 Mon Sep 17 00:00:00 2001
+From: EberhartLeberhart <EberhartLeberhart@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 19:16:42 +0100
+Subject: [PATCH] media: sprd: vsp: accept the controls GStreamer sends in
+ slice mode
+
+GStreamer's v4l2slh264dec always sets V4L2_CID_STATELESS_H264_PRED_WEIGHTS
+in slice based mode, and V4L2_CID_STATELESS_H264_SCALING_MATRIX when the
+stream carries one. Without these controls the whole request was rejected.
+Register both; Baseline uses neither.
+
+Both GStreamer and FFmpeg count the NAL header byte in header_bit_size,
+so make that the default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/platform/sprd/vsp/sprd-vsp-dec.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/platform/sprd/vsp/sprd-vsp-dec.c b/drivers/media/platform/sprd/vsp/sprd-vsp-dec.c
+index 29ca51fef..6bc35dbfc 100644
+--- a/drivers/media/platform/sprd/vsp/sprd-vsp-dec.c
++++ b/drivers/media/platform/sprd/vsp/sprd-vsp-dec.c
+@@ -87,10 +87,10 @@
+ #define VSP_CAP_MAX		32		/* Referenznummern sind Puffernummern (6 Bit, 0x3f = leer) */
+ #define VSP_LISTE_MAX		30		/* 6 Woerter 0x1068..0x107c zu je 5 Nummern */
+ 
+-static bool kopf_mit_nal;
++static bool kopf_mit_nal = true;
+ module_param(kopf_mit_nal, bool, 0644);
+ MODULE_PARM_DESC(kopf_mit_nal,
+-		 "header_bit_size zaehlt das NAL-Kopfbyte schon mit (FFmpeg); Standard: nein (GStreamer)");
++		 "header_bit_size zaehlt das NAL-Kopfbyte mit (GStreamer, FFmpeg; Standard: ja)");
+ 
+ static unsigned int schutz_mib = 32;
+ module_param(schutz_mib, uint, 0444);
+@@ -1084,6 +1084,10 @@ static const struct v4l2_ctrl_config vsp_ctrls[] = {
+ 	{ .id = V4L2_CID_STATELESS_H264_PPS, .ops = &vsp_ctrl_ops },
+ 	{ .id = V4L2_CID_STATELESS_H264_DECODE_PARAMS },
+ 	{ .id = V4L2_CID_STATELESS_H264_SLICE_PARAMS },
++	/* GStreamer schickt im Slice-Modus immer Gewichte mit, bei Baseline ungenutzt */
++	{ .id = V4L2_CID_STATELESS_H264_PRED_WEIGHTS },
++	/* nur bei Skalierungsmatrix im Strom (High-Profil); angenommen, aber nicht benutzt */
++	{ .id = V4L2_CID_STATELESS_H264_SCALING_MATRIX },
+ 	{
+ 		.id = V4L2_CID_STATELESS_H264_DECODE_MODE,
+ 		.min = V4L2_STATELESS_H264_DECODE_MODE_SLICE_BASED,
+-- 
+2.43.0
+
