@@ -1,0 +1,1518 @@
+From c78bdddf0bfb7eca95c5b8fe954a6eb1ff3ce777 Mon Sep 17 00:00:00 2001
+From: EberhartLeberhart <EberhartLeberhart@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 18:22:59 +0100
+Subject: [PATCH] media: sprd: add VSP H.264 stateless decoder for UMS9230
+
+Add a V4L2 stateless decoder for the VSP video block of the Unisoc
+UMS9230 (T7250), as found in the Xiaomi Redmi A5: H.264 Baseline
+(CAVLC, I and P slices, frames only), slice based via the request API,
+Annex B start codes, NV12 output up to 1920x1088.
+
+The register layout and programming sequence were worked out from a
+write trace and verified against 190 slices from 6 test streams
+(1280x720: 30/30 frames bit-exact), see DECODER.md in the Redmi A5
+repository. No vendor code or data is used; the coeff_token table the
+hardware needs is computed at probe time from H.264 Table 9-5.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/platform/sprd/Kconfig           |    1 +
+ drivers/media/platform/sprd/Makefile          |    1 +
+ drivers/media/platform/sprd/vsp/Kconfig       |   17 +
+ drivers/media/platform/sprd/vsp/Makefile      |    2 +
+ .../media/platform/sprd/vsp/sprd-vsp-dec.c    | 1432 +++++++++++++++++
+ 5 files changed, 1453 insertions(+)
+ create mode 100644 drivers/media/platform/sprd/vsp/Kconfig
+ create mode 100644 drivers/media/platform/sprd/vsp/Makefile
+ create mode 100644 drivers/media/platform/sprd/vsp/sprd-vsp-dec.c
+
+diff --git a/drivers/media/platform/sprd/Kconfig b/drivers/media/platform/sprd/Kconfig
+index d9ebfc629..614c1138b 100644
+--- a/drivers/media/platform/sprd/Kconfig
++++ b/drivers/media/platform/sprd/Kconfig
+@@ -4,3 +4,4 @@ comment "Unisoc media platform drivers"
+ 
+ source "drivers/media/platform/sprd/camsys/Kconfig"
+ source "drivers/media/platform/sprd/isp/Kconfig"
++source "drivers/media/platform/sprd/vsp/Kconfig"
+diff --git a/drivers/media/platform/sprd/Makefile b/drivers/media/platform/sprd/Makefile
+index 6167ab2a4..c50497d55 100644
+--- a/drivers/media/platform/sprd/Makefile
++++ b/drivers/media/platform/sprd/Makefile
+@@ -1,3 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-y += camsys/
+ obj-y += isp/
++obj-y += vsp/
+diff --git a/drivers/media/platform/sprd/vsp/Kconfig b/drivers/media/platform/sprd/vsp/Kconfig
+new file mode 100644
+index 000000000..4603240ae
+--- /dev/null
++++ b/drivers/media/platform/sprd/vsp/Kconfig
+@@ -0,0 +1,17 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++config VIDEO_SPRD_VSP
++	tristate "Unisoc VSP H.264 stateless video decoder"
++	depends on ARCH_SPRD || COMPILE_TEST
++	depends on V4L_MEM2MEM_DRIVERS
++	depends on VIDEO_DEV
++	select MEDIA_CONTROLLER
++	select VIDEOBUF2_DMA_CONTIG
++	select V4L2_MEM2MEM_DEV
++	help
++	  V4L2 stateless decoder for the VSP video block of the Unisoc
++	  UMS9230 (T7250), e.g. in the Xiaomi Redmi A5. H.264 Baseline
++	  (CAVLC, I and P slices, frames only), slice based, NV12 output.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called sprd-vsp-dec.
+diff --git a/drivers/media/platform/sprd/vsp/Makefile b/drivers/media/platform/sprd/vsp/Makefile
+new file mode 100644
+index 000000000..5bb1cf11f
+--- /dev/null
++++ b/drivers/media/platform/sprd/vsp/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_VIDEO_SPRD_VSP) += sprd-vsp-dec.o
+diff --git a/drivers/media/platform/sprd/vsp/sprd-vsp-dec.c b/drivers/media/platform/sprd/vsp/sprd-vsp-dec.c
+new file mode 100644
+index 000000000..29ca51fef
+--- /dev/null
++++ b/drivers/media/platform/sprd/vsp/sprd-vsp-dec.c
+@@ -0,0 +1,1432 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Unisoc UMS9230 (T7250, Redmi A5 "serenity"): VSP-Videodecoder als V4L2-Stateless-Decoder
++ *
++ * H.264 Baseline (CAVLC, I- und P-Slices, nur Vollbilder), Slice fuer Slice ueber die Request-API,
++ * Bitstrom mit Annex-B-Startcode. Bildformat NV12.
++ *
++ * Registerbelegung und Ablauf sind selbst ermittelt (Schreibspur der Hersteller-Bibliothek,
++ * Gegenpruefung an 190 Slices aus 6 Videos, 720p 30/30 Bilder bitgleich); Beschreibung in
++ * DECODER.md des Redmi-A5-Projekts. Es enthaelt keinen Code und keine Daten des Herstellers:
++ * die einzige Tabelle (+0x3000) wird beim Laden aus der H.264-Norm (Tabelle 9-5) berechnet.
++ *
++ * Ein Auftrag = ein Slice:
++ *   Reset, Bitleser auf den Slice stellen (zwei Startcode-Suchen, dann Lesemodus und
++ *   NAL-Kopf + Slice-Kopf ueberspringen), Tabelle, Puffer, Referenzplaetze, Slice-Register,
++ *   Start; der Interrupt meldet das Ende.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/iommu.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <linux/reset.h>
++#include <linux/scatterlist.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-ioctl.h>
++#include <media/v4l2-mem2mem.h>
++#include <media/videobuf2-dma-contig.h>
++
++#define VSP_NAME		"sprd-vsp-dec"
++
++/* Registerfenster: IOMMU ab +0, GLB ab +0x1000, Referenzplaetze +0x2400, Tabelle +0x3000, BSM +0x8000 */
++#define MMU_CFG			0x0004
++#define MMU_A0			0x00a0
++#define MMU_A4			0x00a4
++
++#define GLB			0x1000
++#define GLB_INT_MASK		(GLB + 0x04)
++#define GLB_INT_CLR		(GLB + 0x08)
++#define GLB_INT_RAW		(GLB + 0x0c)
++#define GLB_BUS			(GLB + 0x10)
++#define GLB_MODUS		(GLB + 0x20)
++#define GLB_LAUF		(GLB + 0x28)
++#define GLB_START		(GLB + 0x30)
++#define GLB_38			(GLB + 0x38)
++#define GLB_BSM_BASIS		(GLB + 0x80)
++#define GLB_AUS_Y		(GLB + 0x88)
++#define GLB_AUS_UV		(GLB + 0x8c)
++#define GLB_AUS_MB		(GLB + 0x90)
++#define VSP_INT_ALLE		0x1fff
++#define VSP_INT_FEHLER		(BIT(0) | BIT(4) | BIT(5))	/* BSM-Ueberlauf, VLD-Fehler, Zeitueberschreitung */
++
++#define REF_Y			0x2400
++#define REF_UV			0x2500
++#define REF_MB			0x2600
++#define REF_PLAETZE		64
++
++#define TABELLE			0x3000
++#define TABELLE_N		72
++
++#define BSM			0x8000
++#define BSM_LAENGE		(BSM + 0x00)
++#define BSM_START		(BSM + 0x04)
++#define BSM_BEFEHL		(BSM + 0x08)
++#define BSM_FENSTER		(BSM + 0x10)
++#define BSM_STATUS		(BSM + 0x18)	/* Bit 27: beschaeftigt */
++#define BSM_GEFUNDEN		(BSM + 0x1c)	/* Bit 2: Startcode gefunden */
++#define BSM_BEREIT		(BSM + 0x20)	/* Bit 0: Daten bereit */
++#define BSM_NAL_LAENGE		(BSM + 0x38)
++
++#define VSP_MIN_B		16
++#define VSP_MAX_B		1920
++#define VSP_MIN_H		16
++#define VSP_MAX_H		1088
++#define VSP_MB_BYTES		128		/* Makroblock-Puffer je Bild: 128 Byte je Makroblock */
++#define VSP_CAP_MAX		32		/* Referenznummern sind Puffernummern (6 Bit, 0x3f = leer) */
++#define VSP_LISTE_MAX		30		/* 6 Woerter 0x1068..0x107c zu je 5 Nummern */
++
++static bool kopf_mit_nal;
++module_param(kopf_mit_nal, bool, 0644);
++MODULE_PARM_DESC(kopf_mit_nal,
++		 "header_bit_size zaehlt das NAL-Kopfbyte schon mit (FFmpeg); Standard: nein (GStreamer)");
++
++static unsigned int schutz_mib = 32;
++module_param(schutz_mib, uint, 0444);
++MODULE_PARM_DESC(schutz_mib, "Schutzzone am Ende des IOMMU-Fensters in MiB (0 = aus)");
++
++struct vsp_dev {
++	struct device *dev;
++	void __iomem *base;
++	struct clk *clk_eb;
++	struct clk *clk_core;
++	struct reset_control *rst_core;
++	struct reset_control *rst_global;
++	int irq;
++
++	struct v4l2_device v4l2_dev;
++	struct video_device vdev;
++	struct media_device mdev;
++	struct v4l2_m2m_dev *m2m_dev;
++	struct mutex lock;
++
++	struct delayed_work wachhund;
++	atomic_t laeuft;	/* 1, solange ein Auftrag in der Hardware ist */
++	bool frisch;		/* seit dem Einschalten noch kein Auftrag: Grundeinstellung schreiben */
++
++	u32 tabelle[TABELLE_N];
++
++	struct page *schutz_seite;
++	struct sg_table schutz_sgt;
++	bool schutz_an;
++};
++
++struct vsp_ctx {
++	struct v4l2_fh fh;
++	struct vsp_dev *vsp;
++	struct v4l2_ctrl_handler hdl;
++	struct v4l2_pix_format src_fmt;
++	struct v4l2_pix_format dst_fmt;
++
++	void *strom;		/* Zwischenpuffer fuer den Slice (+ Startcode dahinter) */
++	dma_addr_t strom_dma;
++	size_t strom_groesse;
++
++	void *platz;		/* Platzhalter fuer unbenutzte Referenzplaetze */
++	dma_addr_t platz_dma;
++	size_t platz_groesse;
++
++	unsigned int slice_nr;
++};
++
++struct vsp_buf {
++	struct v4l2_m2m_buffer m2m;	/* muss vorn stehen */
++	void *mb;
++	dma_addr_t mb_dma;
++	size_t mb_groesse;
++};
++
++static inline void vsp_w(struct vsp_dev *vsp, u32 off, u32 wert)
++{
++	writel(wert, vsp->base + off);
++}
++
++static inline u32 vsp_r(struct vsp_dev *vsp, u32 off)
++{
++	return readl(vsp->base + off);
++}
++
++static struct vsp_ctx *datei_ctx(struct file *file)
++{
++	return container_of(file_to_v4l2_fh(file), struct vsp_ctx, fh);
++}
++
++static struct vsp_buf *vb_zu_buf(struct vb2_buffer *vb)
++{
++	return container_of(to_vb2_v4l2_buffer(vb), struct vsp_buf, m2m.vb);
++}
++
++/* ------------------------------------------------------------------ */
++/* Tabelle +0x3000 aus der Norm                                       */
++
++/*
++ * coeff_token, H.264 Tabelle 9-5: je nC-Bereich eine Zeile je TotalCoeff 0..16, darin die
++ * Codewoerter fuer TrailingOnes 0..3 ("" = gibt es nicht).
++ */
++static const char *const coeff_token[3][17][4] = {
++	{	/* 0 <= nC < 2 */
++		{ "1", "", "", "" },
++		{ "000101", "01", "", "" },
++		{ "00000111", "000100", "001", "" },
++		{ "000000111", "00000110", "0000101", "00011" },
++		{ "0000000111", "000000110", "00000101", "000011" },
++		{ "00000000111", "0000000110", "000000101", "0000100" },
++		{ "0000000001111", "00000000110", "0000000101", "00000100" },
++		{ "0000000001011", "0000000001110", "00000000101", "000000100" },
++		{ "0000000001000", "0000000001010", "0000000001101", "0000000100" },
++		{ "00000000001111", "00000000001110", "0000000001001", "00000000100" },
++		{ "00000000001011", "00000000001010", "00000000001101", "0000000001100" },
++		{ "000000000001111", "000000000001110", "00000000001001", "00000000001100" },
++		{ "000000000001011", "000000000001010", "000000000001101", "00000000001000" },
++		{ "0000000000001111", "000000000000001", "000000000001001", "000000000001100" },
++		{ "0000000000001011", "0000000000001110", "0000000000001101", "000000000001000" },
++		{ "0000000000000111", "0000000000001010", "0000000000001001", "0000000000001100" },
++		{ "0000000000000100", "0000000000000110", "0000000000000101", "0000000000001000" },
++	}, {	/* 2 <= nC < 4 */
++		{ "11", "", "", "" },
++		{ "001011", "10", "", "" },
++		{ "000111", "00111", "011", "" },
++		{ "0000111", "001010", "001001", "0101" },
++		{ "00000111", "000110", "000101", "0100" },
++		{ "00000100", "0000110", "0000101", "00110" },
++		{ "000000111", "00000110", "00000101", "001000" },
++		{ "00000001111", "000000110", "000000101", "000100" },
++		{ "00000001011", "00000001110", "00000001101", "0000100" },
++		{ "000000001111", "00000001010", "00000001001", "000000100" },
++		{ "000000001011", "000000001110", "000000001101", "00000001100" },
++		{ "000000001000", "000000001010", "000000001001", "00000001000" },
++		{ "0000000001111", "0000000001110", "0000000001101", "000000001100" },
++		{ "0000000001011", "0000000001010", "0000000001001", "0000000001100" },
++		{ "0000000000111", "00000000001011", "0000000000110", "0000000001000" },
++		{ "00000000001001", "00000000001000", "00000000001010", "0000000000001" },
++		{ "00000000000111", "00000000000110", "00000000000101", "00000000000100" },
++	}, {	/* 4 <= nC < 8 */
++		{ "1111", "", "", "" },
++		{ "001111", "1110", "", "" },
++		{ "001011", "01111", "1101", "" },
++		{ "001000", "01100", "01110", "1100" },
++		{ "0001111", "01010", "01011", "1011" },
++		{ "0001011", "01000", "01001", "1010" },
++		{ "0001001", "001110", "001101", "1001" },
++		{ "0001000", "001010", "001001", "1000" },
++		{ "00001111", "0001110", "0001101", "01101" },
++		{ "00001011", "00001110", "0001010", "001100" },
++		{ "000001111", "00001010", "00001101", "0001100" },
++		{ "000001011", "000001110", "00001001", "00001100" },
++		{ "000001000", "000001010", "000001101", "00001000" },
++		{ "0000001101", "000000111", "000001001", "000001100" },
++		{ "0000001001", "0000001100", "0000001011", "0000001010" },
++		{ "0000000101", "0000001000", "0000000111", "0000000110" },
++		{ "0000000001", "0000000100", "0000000011", "0000000010" },
++	},
++};
++
++/*
++ * Eine VLC-Tabelle nach Hardware-Art: je Zahl fuehrender Nullen eine Gruppe, die k Bits nach der
++ * ersten 1 liest (k = laengster Code der Gruppe); 2^k Plaetze, kuerzere Codes mehrfach, Beginn auf
++ * einem Vielfachen von 2^k. Eintrag = TrailingOnes << 6 | TotalCoeff.
++ */
++static void vsp_vlc(const char *const codes[17][4], u8 *aus)
++{
++	unsigned int lz, pos = 0;
++
++	for (lz = 0; lz < 16; lz++) {
++		int k = -1, tc, t1;
++		unsigned int i;
++
++		for (tc = 0; tc < 17; tc++)
++			for (t1 = 0; t1 < 4; t1++) {
++				const char *c = codes[tc][t1];
++
++				if (*c && strspn(c, "0") == lz)
++					k = max_t(int, k, strlen(c) - lz - 1);
++			}
++		if (k < 0)
++			continue;
++		pos = ALIGN(pos, 1U << k);
++		for (i = 0; i < (1U << k); i++, pos++) {
++			u8 wert = 0;
++
++			for (tc = 0; tc < 17 && !wert; tc++)
++				for (t1 = 0; t1 < 4; t1++) {
++					const char *c = codes[tc][t1];
++					unsigned int m, j, rest = 0;
++
++					if (!*c || strspn(c, "0") != lz)
++						continue;
++					m = strlen(c) - lz - 1;
++					for (j = 0; j < m; j++)
++						rest = rest << 1 | (c[lz + 1 + j] == '1');
++					if ((i >> (k - m)) == rest) {
++						wert = t1 << 6 | tc;
++						break;
++					}
++				}
++			if (pos < TABELLE_N)
++				aus[pos] = wert;
++		}
++	}
++}
++
++static void vsp_tabelle_bauen(u32 *tab)
++{
++	u8 b[4][TABELLE_N] = {};
++	unsigned int i, tc, t1;
++
++	/* Byte 0: nC >= 8, feste 6-Bit-Codes, Platz (TotalCoeff - 1) * 4 + TrailingOnes */
++	for (tc = 1; tc <= 16; tc++)
++		for (t1 = 0; t1 <= min(tc, 3U); t1++)
++			b[0][(tc - 1) * 4 + t1] = t1 << 6 | tc;
++	vsp_vlc(coeff_token[2], b[1]);
++	vsp_vlc(coeff_token[1], b[2]);
++	vsp_vlc(coeff_token[0], b[3]);
++	for (i = 0; i < TABELLE_N; i++)
++		tab[i] = b[0][i] | b[1][i] << 8 | b[2][i] << 16 | (u32)b[3][i] << 24;
++}
++
++/* ------------------------------------------------------------------ */
++/* Hardware                                                           */
++
++static int vsp_reset(struct vsp_dev *vsp)
++{
++	int ret;
++
++	ret = reset_control_assert(vsp->rst_core);
++	if (ret)
++		return ret;
++	ret = reset_control_assert(vsp->rst_global);
++	if (ret)
++		goto aus;
++	udelay(10);
++	ret = reset_control_deassert(vsp->rst_global);
++aus:
++	reset_control_deassert(vsp->rst_core);
++	return ret;
++}
++
++static void vsp_int_ruhe(struct vsp_dev *vsp)
++{
++	vsp_w(vsp, GLB_INT_MASK, 0);
++	vsp_w(vsp, GLB_INT_CLR, VSP_INT_ALLE);
++}
++
++/* nach jedem Auftrag, wie die Bibliothek */
++static void vsp_aufraeumen(struct vsp_dev *vsp)
++{
++	vsp_w(vsp, MMU_A0, 0);
++	vsp_w(vsp, GLB_INT_MASK, 0);
++	vsp_w(vsp, GLB_INT_CLR, VSP_INT_ALLE);
++	vsp_w(vsp, MMU_A4, 0xff);
++	vsp_w(vsp, GLB_LAUF, 0);
++}
++
++static void vsp_bsm_frei(struct vsp_dev *vsp)
++{
++	u32 v;
++
++	readl_poll_timeout_atomic(vsp->base + BSM_STATUS, v, !(v & BIT(27)), 1, 10000);
++}
++
++static int vsp_bsm_bereit(struct vsp_dev *vsp)
++{
++	u32 v;
++
++	return readl_poll_timeout_atomic(vsp->base + BSM_BEREIT, v, v & BIT(0), 1, 10000);
++}
++
++/* Bitleser einstellen; beim Suchen warten, bis der Startcode gefunden ist */
++static int vsp_bsm_cfg(struct vsp_dev *vsp, dma_addr_t iova, u32 off, bool suchen, u32 laenge)
++{
++	u32 v;
++
++	vsp_bsm_frei(vsp);
++	vsp_w(vsp, GLB_BSM_BASIS, lower_32_bits(iova & ~0xfULL) >> 4);
++	vsp_w(vsp, BSM_BEFEHL, 6);
++	vsp_w(vsp, BSM_START, (suchen ? 0xc0000000 : 0x80000000) | ((iova & 0xf) + off));
++	vsp_w(vsp, BSM_LAENGE, 0x80000000 | laenge);
++	if (!suchen)
++		return 0;
++	return readl_poll_timeout_atomic(vsp->base + BSM_GEFUNDEN, v, v & BIT(2), 1, 50000);
++}
++
++static void vsp_bsm_stopp(struct vsp_dev *vsp)
++{
++	vsp_bsm_frei(vsp);
++	vsp_w(vsp, BSM_START, 0);
++	vsp_bsm_frei(vsp);
++}
++
++/*
++ * Bitleser wie die Bibliothek: Suche ab Pufferanfang, zweite Suche ab dem Startcode (liefert in
++ * BSM+0x38 die NAL-Laenge), dann Lesemodus ab dem NAL-Kopf und NAL-Kopf + Slice-Kopf ueberspringen.
++ */
++static int vsp_bitleser(struct vsp_ctx *ctx, u32 sc, u32 kopf_bits, u32 *nal_laenge)
++{
++	struct vsp_dev *vsp = ctx->vsp;
++	dma_addr_t iova = ctx->strom_dma;
++	u32 laenge = ctx->strom_groesse;
++	u32 rest, erstes;
++	int ret;
++
++	ret = vsp_bsm_cfg(vsp, iova, 0, true, laenge);
++	if (ret)
++		return ret;
++	vsp_bsm_stopp(vsp);
++	ret = vsp_bsm_cfg(vsp, iova, sc, true, laenge - sc);
++	if (ret)
++		return ret;
++	*nal_laenge = vsp_r(vsp, BSM_NAL_LAENGE);
++	vsp_bsm_stopp(vsp);
++	vsp_bsm_cfg(vsp, iova, sc, false, laenge - sc);
++	ret = vsp_bsm_bereit(vsp);
++	if (ret)
++		return ret;
++	vsp_w(vsp, BSM_BEFEHL, 8 << 24);
++	erstes = vsp_r(vsp, BSM_FENSTER) & 0xff;
++	if ((erstes & 0x1f) != 1 && (erstes & 0x1f) != 5) {
++		dev_dbg(vsp->dev, "Bitleser steht nicht auf einem Slice: 0x%02x\n", erstes);
++		return -EINVAL;
++	}
++	for (rest = 8 + kopf_bits; rest; ) {
++		u32 n = min(rest, 32U);
++
++		ret = vsp_bsm_bereit(vsp);
++		if (ret)
++			return ret;
++		vsp_w(vsp, BSM_BEFEHL, n << 24 | 1);
++		rest -= n;
++	}
++	return vsp_bsm_bereit(vsp);
++}
++
++/* nach dem Einschalten einmal: wie die Bibliothek beim Oeffnen */
++static void vsp_grundeinstellung(struct vsp_dev *vsp)
++{
++	u32 o;
++
++	vsp_reset(vsp);
++	vsp_w(vsp, MMU_CFG, 0xb);
++	vsp_w(vsp, GLB_BUS, 0xd0);
++	for (o = 0x1288; o < 0x1388; o += 4)
++		vsp_w(vsp, o, 0);
++	for (o = 0x2088; o < 0x2188; o += 4)
++		vsp_w(vsp, o, 0);
++	for (o = 0x1400; o < 0x1430; o += 4)
++		vsp_w(vsp, o, 0);
++	for (o = 0x1440; o < 0x1470; o += 4)
++		vsp_w(vsp, o, 0);
++	for (o = 0x1480; o < 0x1500; o += 4)
++		vsp_w(vsp, o, 0);
++}
++
++/* ------------------------------------------------------------------ */
++/* H.264: ein Slice                                                   */
++
++static void *vsp_ctrl(struct vsp_ctx *ctx, u32 id)
++{
++	struct v4l2_ctrl *c = v4l2_ctrl_find(&ctx->hdl, id);
++
++	return c ? c->p_cur.p : NULL;
++}
++
++static s32 vsp_poc(const struct v4l2_h264_dpb_entry *e)
++{
++	return min(e->top_field_order_cnt, e->bottom_field_order_cnt);
++}
++
++/* Startcode am Pufferanfang: Laenge bis zum NAL-Kopf, 0 = keiner */
++static u32 vsp_startcode(const u8 *d, u32 n)
++{
++	u32 i;
++
++	for (i = 0; i + 3 < n && i < 32; i++) {
++		if (d[i])
++			return 0;
++		if (d[i + 1] == 0 && d[i + 2] == 1)
++			return i + 3;
++	}
++	return 0;
++}
++
++static int vsp_h264_slice(struct vsp_ctx *ctx, struct vb2_v4l2_buffer *src,
++			  struct vb2_v4l2_buffer *dst)
++{
++	struct vsp_dev *vsp = ctx->vsp;
++	const struct v4l2_ctrl_h264_sps *sps = vsp_ctrl(ctx, V4L2_CID_STATELESS_H264_SPS);
++	const struct v4l2_ctrl_h264_pps *pps = vsp_ctrl(ctx, V4L2_CID_STATELESS_H264_PPS);
++	const struct v4l2_ctrl_h264_decode_params *dec =
++		vsp_ctrl(ctx, V4L2_CID_STATELESS_H264_DECODE_PARAMS);
++	const struct v4l2_ctrl_h264_slice_params *sl =
++		vsp_ctrl(ctx, V4L2_CID_STATELESS_H264_SLICE_PARAMS);
++	struct vb2_queue *cap_q = v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx);
++	struct vsp_buf *aus = container_of(dst, struct vsp_buf, m2m.vb);
++	struct {
++		u32 nr;
++		s32 poc;
++		dma_addr_t y, mb;
++	} liste[VSP_LISTE_MAX];
++	u32 wmb, hmb, mbs, fm, qp, sc, nal_laenge = 0, n_dpb = 0, n_liste = 0, i, o;
++	u32 groesse_y = ctx->dst_fmt.bytesperline * ctx->dst_fmt.height;
++	dma_addr_t y;
++	bool p;
++	u8 *daten;
++	u32 n;
++	s32 poc;
++	int ret;
++
++	if (!sps || !pps || !dec || !sl)
++		return -EINVAL;
++
++	wmb = sps->pic_width_in_mbs_minus1 + 1;
++	hmb = sps->pic_height_in_map_units_minus1 + 1;
++	mbs = wmb * hmb;
++	if (wmb * 16 != ctx->dst_fmt.width || hmb * 16 != ctx->dst_fmt.height) {
++		dev_dbg(vsp->dev, "SPS %ux%u passt nicht zum Format %ux%u\n", wmb * 16, hmb * 16,
++			ctx->dst_fmt.width, ctx->dst_fmt.height);
++		return -EINVAL;
++	}
++	if (sl->slice_type != V4L2_H264_SLICE_TYPE_P && sl->slice_type != V4L2_H264_SLICE_TYPE_I)
++		return -EOPNOTSUPP;
++	p = sl->slice_type == V4L2_H264_SLICE_TYPE_P;
++	fm = sl->first_mb_in_slice;
++	if (fm >= mbs)
++		return -EINVAL;
++
++	/* Slice in den Zwischenpuffer, dahinter ein Startcode als Endmarke */
++	daten = vb2_plane_vaddr(&src->vb2_buf, 0);
++	n = vb2_get_plane_payload(&src->vb2_buf, 0);
++	if (!daten || n + 8 > ctx->strom_groesse)
++		return -EINVAL;
++	memcpy(ctx->strom, daten, n);
++	memcpy(ctx->strom + n, "\0\0\0\1", 4);
++	memset(ctx->strom + n + 4, 0, min_t(size_t, ctx->strom_groesse - n - 4, 64));
++	sc = vsp_startcode(ctx->strom, n);
++	if (!sc)
++		return -EINVAL;
++
++	/* Referenzliste 0: Nummer = Puffernummer des Capture-Puffers */
++	for (i = 0; i < V4L2_H264_NUM_DPB_ENTRIES; i++)
++		if ((dec->dpb[i].flags & (V4L2_H264_DPB_ENTRY_FLAG_VALID | V4L2_H264_DPB_ENTRY_FLAG_ACTIVE)) ==
++		    (V4L2_H264_DPB_ENTRY_FLAG_VALID | V4L2_H264_DPB_ENTRY_FLAG_ACTIVE))
++			n_dpb++;
++	if (p) {
++		n_liste = min3((u32)sl->num_ref_idx_l0_active_minus1 + 1, n_dpb, (u32)VSP_LISTE_MAX);
++		if (!n_liste)
++			return -EINVAL;
++		for (i = 0; i < n_liste; i++) {
++			u8 idx = sl->ref_pic_list0[i].index;
++			struct vb2_buffer *rb;
++			struct vsp_buf *r;
++
++			if (idx >= V4L2_H264_NUM_DPB_ENTRIES)
++				return -EINVAL;
++			rb = vb2_find_buffer(cap_q, dec->dpb[idx].reference_ts);
++			if (!rb || rb->index >= 0x3f) {
++				dev_dbg(vsp->dev, "Referenz %u (Zeit %llu) fehlt\n", i,
++					dec->dpb[idx].reference_ts);
++				return -EINVAL;
++			}
++			r = vb_zu_buf(rb);
++			liste[i].nr = rb->index;
++			liste[i].poc = vsp_poc(&dec->dpb[idx]);
++			liste[i].y = vb2_dma_contig_plane_dma_addr(rb, 0);
++			liste[i].mb = r->mb_dma;
++		}
++	}
++
++	ctx->slice_nr = fm ? ctx->slice_nr + 1 : 0;
++	qp = 26 + pps->pic_init_qp_minus26 + sl->slice_qp_delta;
++	poc = min(dec->top_field_order_cnt, dec->bottom_field_order_cnt);
++	y = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
++
++	if (vsp->frisch) {
++		vsp_grundeinstellung(vsp);
++		vsp->frisch = false;
++	}
++	vsp_reset(vsp);
++	vsp_w(vsp, MMU_CFG, 0xb);
++	vsp_w(vsp, GLB_BUS, 0xd0);
++	vsp_w(vsp, GLB_LAUF, 0);
++	vsp_w(vsp, GLB_MODUS, 4);
++
++	ret = vsp_bitleser(ctx, sc, sl->header_bit_size - (kopf_mit_nal ? 8 : 0), &nal_laenge);
++	if (ret) {
++		dev_dbg(vsp->dev, "Bitleser: %d\n", ret);
++		return ret;
++	}
++	if (!nal_laenge)
++		nal_laenge = n - sc;
++
++	for (i = 0; i < TABELLE_N; i++)
++		vsp_w(vsp, TABELLE + 4 * i, vsp->tabelle[i]);
++	vsp_w(vsp, GLB_LAUF, 0);
++	vsp_w(vsp, GLB_AUS_Y, lower_32_bits(y) >> 4);
++	vsp_w(vsp, GLB_AUS_UV, lower_32_bits(y + groesse_y) >> 4);
++	vsp_w(vsp, GLB_AUS_MB, lower_32_bits(aus->mb_dma) >> 4);
++
++	/*
++	 * Platz i = i-ter Eintrag der Referenzliste (die Bibliothek: 0x2400 ist immer die neueste
++	 * Referenz); die Nummern in 0x1068 sind davon unabhaengig. Rest: Platzhalter.
++	 */
++	for (i = 0; i < REF_PLAETZE; i++) {
++		dma_addr_t ry = ctx->platz_dma, ruv = ctx->platz_dma + groesse_y;
++		dma_addr_t rmb = ctx->platz_dma + groesse_y * 3 / 2;
++
++		if (i < n_liste) {
++			ry = liste[i].y;
++			ruv = liste[i].y + groesse_y;
++			rmb = liste[i].mb;
++		}
++		vsp_w(vsp, REF_Y + 4 * i, lower_32_bits(ry) >> 4);
++		vsp_w(vsp, REF_UV + 4 * i, lower_32_bits(ruv) >> 4);
++		vsp_w(vsp, REF_MB + 4 * i, lower_32_bits(rmb) >> 4);
++	}
++
++	/* Slice-Register (Generator, DECODER.md 03.12.) */
++	vsp_w(vsp, 0x1020, p ? 0x11010004 : 0x11000004);
++	vsp_w(vsp, 0x1034, nal_laenge);
++	vsp_w(vsp, 0x103c, 0x80000000 | (qp & 0x3f) << 25 | (ctx->slice_nr & 0x1ff) << 16 | mbs);
++	vsp_w(vsp, 0x1040, 0);
++	vsp_w(vsp, 0x1044, fm << 16 | (fm / wmb) << 8 | (fm % wmb));
++	vsp_w(vsp, 0x1048, 0x1000 | (sl->disable_deblocking_filter_idc == 1 ? BIT(19) : 0) |
++		       ((2 * sl->slice_beta_offset_div2) & 0x1f) << 5 |
++		       ((2 * sl->slice_alpha_c0_offset_div2) & 0x1f));
++	vsp_w(vsp, 0x104c, p ? (min(n_dpb, 15U) << 20 | 0x0f8000 | (n_liste - 1) << 10 | 0x3de)
++			     : 0x0fffde);
++	vsp_w(vsp, 0x1050, poc);
++	vsp_w(vsp, 0x1054, poc);
++	vsp_w(vsp, 0x1058, poc);
++	vsp_w(vsp, 0x105c, 0);
++	vsp_w(vsp, 0x1060, 0);
++	vsp_w(vsp, 0x1180, (hmb * 16) << 16 | wmb * 16);
++	vsp_w(vsp, 0x1024, hmb << 8 | wmb);
++	vsp_w(vsp, 0x1064, p ? 0xffffffff : 0);
++	for (o = 0; o < 6; o++) {
++		u32 v = 0;
++
++		for (i = 0; i < 5; i++) {
++			u32 k = 5 * o + i;
++
++			v |= (k < n_liste ? liste[k].nr : 0x3f) << (6 * i);
++		}
++		vsp_w(vsp, 0x1068 + 4 * o, p ? (v | 0xc0000000) : 0);
++	}
++	for (o = 0x1160; o <= 0x1170; o += 4)
++		vsp_w(vsp, o, p ? 0xffffffff : 0);
++	for (o = 0x1184; o < 0x119c; o += 4)
++		vsp_w(vsp, o, 0);
++	for (i = 0; i < 32; i++)
++		vsp_w(vsp, 0x1200 + 4 * i, i < n_liste ? (u32)liste[i].poc : 0);
++	vsp_w(vsp, 0x1280, n_liste < 32 ? ~(BIT(n_liste) - 1) : 0);
++	vsp_w(vsp, 0x1284, 0);
++	for (o = 0x2000; o < 0x2088; o += 4)
++		vsp_w(vsp, o, o == 0x2080 ? 0xffffffff : 0);
++
++	dev_dbg(vsp->dev, "Slice %u: %c, MB %u, QP %u, POC %d, %u Referenzen, NAL %u Byte\n",
++		ctx->slice_nr, p ? 'P' : 'I', fm, qp, poc, n_liste, nal_laenge);
++	return 0;
++}
++
++static void vsp_starten(struct vsp_dev *vsp)
++{
++	vsp_w(vsp, GLB_INT_CLR, 0x7ff);
++	vsp_w(vsp, GLB_INT_MASK, 0x1035);
++	vsp_w(vsp, MMU_A0, 0xff);
++	vsp_w(vsp, GLB_38, 0xffffffff);
++	vsp_w(vsp, GLB_LAUF, 1);
++	vsp_w(vsp, GLB_START, 0xa);
++}
++
++static void vsp_fertig(struct vsp_dev *vsp, enum vb2_buffer_state zustand)
++{
++	struct vsp_ctx *ctx = v4l2_m2m_get_curr_priv(vsp->m2m_dev);
++
++	pm_runtime_mark_last_busy(vsp->dev);
++	pm_runtime_put_autosuspend(vsp->dev);
++	if (ctx)
++		v4l2_m2m_buf_done_and_job_finish(vsp->m2m_dev, ctx->fh.m2m_ctx, zustand);
++}
++
++static void vsp_device_run(void *priv)
++{
++	struct vsp_ctx *ctx = priv;
++	struct vsp_dev *vsp = ctx->vsp;
++	struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
++	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
++	struct media_request *req = src->vb2_buf.req_obj.req;
++	int ret;
++
++	if (req)
++		v4l2_ctrl_request_setup(req, &ctx->hdl);
++	v4l2_m2m_buf_copy_metadata(src, dst);
++
++	ret = pm_runtime_resume_and_get(vsp->dev);
++	if (!ret) {
++		ret = vsp_h264_slice(ctx, src, dst);
++		if (ret)
++			pm_runtime_put_autosuspend(vsp->dev);
++	}
++	if (req)
++		v4l2_ctrl_request_complete(req, &ctx->hdl);
++	if (ret) {
++		v4l2_m2m_buf_done_and_job_finish(vsp->m2m_dev, ctx->fh.m2m_ctx, VB2_BUF_STATE_ERROR);
++		return;
++	}
++	atomic_set(&vsp->laeuft, 1);
++	schedule_delayed_work(&vsp->wachhund, msecs_to_jiffies(1000));
++	vsp_starten(vsp);
++}
++
++static irqreturn_t vsp_irq(int irq, void *data)
++{
++	struct vsp_dev *vsp = data;
++	u32 raw = vsp_r(vsp, GLB_INT_RAW);
++
++	if (!(raw & VSP_INT_ALLE))
++		return IRQ_NONE;
++	vsp_int_ruhe(vsp);
++	if (!atomic_xchg(&vsp->laeuft, 0))
++		return IRQ_HANDLED;
++	cancel_delayed_work(&vsp->wachhund);
++	vsp_aufraeumen(vsp);
++	if (raw & VSP_INT_FEHLER)
++		dev_dbg(vsp->dev, "Fehler-Interrupt 0x%04x\n", raw);
++	vsp_fertig(vsp, raw & VSP_INT_FEHLER ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
++	return IRQ_HANDLED;
++}
++
++static void vsp_wachhund(struct work_struct *work)
++{
++	struct vsp_dev *vsp = container_of(to_delayed_work(work), struct vsp_dev, wachhund);
++
++	if (!atomic_xchg(&vsp->laeuft, 0))
++		return;
++	dev_warn(vsp->dev, "keine Antwort vom VSP (RAW 0x%04x, BSM 0x%08x)\n",
++		 vsp_r(vsp, GLB_INT_RAW), vsp_r(vsp, BSM_STATUS));
++	vsp_int_ruhe(vsp);
++	vsp_aufraeumen(vsp);
++	vsp_reset(vsp);
++	vsp->frisch = true;
++	vsp_fertig(vsp, VB2_BUF_STATE_ERROR);
++}
++
++static const struct v4l2_m2m_ops vsp_m2m_ops = {
++	.device_run = vsp_device_run,
++};
++
++/* ------------------------------------------------------------------ */
++/* Formate                                                            */
++
++static void vsp_dst_aus_src(struct vsp_ctx *ctx)
++{
++	struct v4l2_pix_format *d = &ctx->dst_fmt;
++
++	memset(d, 0, sizeof(*d));
++	d->pixelformat = V4L2_PIX_FMT_NV12;
++	d->width = ALIGN(ctx->src_fmt.width, 16);
++	d->height = ALIGN(ctx->src_fmt.height, 16);
++	d->field = V4L2_FIELD_NONE;
++	d->bytesperline = d->width;
++	d->sizeimage = d->bytesperline * d->height * 3 / 2;
++	d->colorspace = ctx->src_fmt.colorspace;
++	d->xfer_func = ctx->src_fmt.xfer_func;
++	d->ycbcr_enc = ctx->src_fmt.ycbcr_enc;
++	d->quantization = ctx->src_fmt.quantization;
++}
++
++static void vsp_src_pruefen(struct v4l2_pix_format *f)
++{
++	f->pixelformat = V4L2_PIX_FMT_H264_SLICE;
++	f->width = clamp(ALIGN(f->width, 16), (u32)VSP_MIN_B, (u32)VSP_MAX_B);
++	f->height = clamp(ALIGN(f->height, 16), (u32)VSP_MIN_H, (u32)VSP_MAX_H);
++	f->field = V4L2_FIELD_NONE;
++	f->bytesperline = 0;
++	f->sizeimage = max_t(u32, f->sizeimage, f->width * f->height * 3 / 4 + SZ_64K);
++	f->sizeimage = min_t(u32, f->sizeimage, SZ_8M);
++}
++
++static int vsp_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, VSP_NAME, sizeof(cap->driver));
++	strscpy(cap->card, "Unisoc VSP H.264 decoder", sizeof(cap->card));
++	return 0;
++}
++
++static int vsp_enum_fmt_out(struct file *file, void *priv, struct v4l2_fmtdesc *f)
++{
++	if (f->index)
++		return -EINVAL;
++	f->pixelformat = V4L2_PIX_FMT_H264_SLICE;
++	return 0;
++}
++
++static int vsp_enum_fmt_cap(struct file *file, void *priv, struct v4l2_fmtdesc *f)
++{
++	if (f->index)
++		return -EINVAL;
++	f->pixelformat = V4L2_PIX_FMT_NV12;
++	return 0;
++}
++
++static int vsp_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *fs)
++{
++	if (fs->index || fs->pixel_format != V4L2_PIX_FMT_H264_SLICE)
++		return -EINVAL;
++	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
++	fs->stepwise.min_width = VSP_MIN_B;
++	fs->stepwise.max_width = VSP_MAX_B;
++	fs->stepwise.step_width = 16;
++	fs->stepwise.min_height = VSP_MIN_H;
++	fs->stepwise.max_height = VSP_MAX_H;
++	fs->stepwise.step_height = 16;
++	return 0;
++}
++
++static int vsp_g_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
++{
++	f->fmt.pix = datei_ctx(file)->src_fmt;
++	return 0;
++}
++
++static int vsp_g_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
++{
++	f->fmt.pix = datei_ctx(file)->dst_fmt;
++	return 0;
++}
++
++static int vsp_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
++{
++	vsp_src_pruefen(&f->fmt.pix);
++	return 0;
++}
++
++static int vsp_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
++{
++	/* das Bildformat folgt aus dem Strom-Format */
++	f->fmt.pix = datei_ctx(file)->dst_fmt;
++	return 0;
++}
++
++static int vsp_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct vsp_ctx *ctx = datei_ctx(file);
++	struct vb2_queue *vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
++	struct vb2_queue *cq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE);
++
++	if (vb2_is_busy(vq))
++		return -EBUSY;
++	vsp_src_pruefen(&f->fmt.pix);
++	ctx->src_fmt = f->fmt.pix;
++	if (!vb2_is_busy(cq))
++		vsp_dst_aus_src(ctx);
++	return 0;
++}
++
++static int vsp_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct vsp_ctx *ctx = datei_ctx(file);
++
++	if (vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type)))
++		return -EBUSY;
++	f->fmt.pix = ctx->dst_fmt;
++	return 0;
++}
++
++static const struct v4l2_ioctl_ops vsp_ioctl_ops = {
++	.vidioc_querycap = vsp_querycap,
++	.vidioc_enum_fmt_vid_cap = vsp_enum_fmt_cap,
++	.vidioc_enum_fmt_vid_out = vsp_enum_fmt_out,
++	.vidioc_enum_framesizes = vsp_enum_framesizes,
++	.vidioc_g_fmt_vid_cap = vsp_g_fmt_cap,
++	.vidioc_g_fmt_vid_out = vsp_g_fmt_out,
++	.vidioc_try_fmt_vid_cap = vsp_try_fmt_cap,
++	.vidioc_try_fmt_vid_out = vsp_try_fmt_out,
++	.vidioc_s_fmt_vid_cap = vsp_s_fmt_cap,
++	.vidioc_s_fmt_vid_out = vsp_s_fmt_out,
++
++	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
++	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
++	.vidioc_qbuf = v4l2_m2m_ioctl_qbuf,
++	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
++	.vidioc_prepare_buf = v4l2_m2m_ioctl_prepare_buf,
++	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
++	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
++	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
++	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
++
++	.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_stateless_try_decoder_cmd,
++	.vidioc_decoder_cmd = v4l2_m2m_ioctl_stateless_decoder_cmd,
++
++	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
++	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
++};
++
++/* ------------------------------------------------------------------ */
++/* Puffer                                                             */
++
++static int vsp_queue_setup(struct vb2_queue *vq, unsigned int *nbufs, unsigned int *nplanes,
++			   unsigned int sizes[], struct device *alloc_devs[])
++{
++	struct vsp_ctx *ctx = vb2_get_drv_priv(vq);
++	u32 groesse = V4L2_TYPE_IS_OUTPUT(vq->type) ? ctx->src_fmt.sizeimage : ctx->dst_fmt.sizeimage;
++
++	if (*nplanes)
++		return (*nplanes != 1 || sizes[0] < groesse) ? -EINVAL : 0;
++	*nplanes = 1;
++	sizes[0] = groesse;
++	return 0;
++}
++
++static int vsp_buf_init(struct vb2_buffer *vb)
++{
++	struct vsp_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++	struct vsp_buf *b = vb_zu_buf(vb);
++
++	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type))
++		return 0;
++	b->mb_groesse = PAGE_ALIGN((ctx->dst_fmt.width / 16) * (ctx->dst_fmt.height / 16) *
++				   VSP_MB_BYTES);
++	b->mb = dma_alloc_coherent(ctx->vsp->dev, b->mb_groesse, &b->mb_dma, GFP_KERNEL);
++	return b->mb ? 0 : -ENOMEM;
++}
++
++static void vsp_buf_cleanup(struct vb2_buffer *vb)
++{
++	struct vsp_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++	struct vsp_buf *b = vb_zu_buf(vb);
++
++	if (!V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) && b->mb)
++		dma_free_coherent(ctx->vsp->dev, b->mb_groesse, b->mb, b->mb_dma);
++	b->mb = NULL;
++}
++
++static int vsp_buf_prepare(struct vb2_buffer *vb)
++{
++	struct vsp_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++	u32 groesse = V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ? ctx->src_fmt.sizeimage
++							       : ctx->dst_fmt.sizeimage;
++
++	if (vb2_plane_size(vb, 0) < groesse)
++		return -EINVAL;
++	if (!V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type))
++		vb2_set_plane_payload(vb, 0, groesse);
++	return 0;
++}
++
++static int vsp_buf_out_validate(struct vb2_buffer *vb)
++{
++	to_vb2_v4l2_buffer(vb)->field = V4L2_FIELD_NONE;
++	return 0;
++}
++
++static void vsp_buf_queue(struct vb2_buffer *vb)
++{
++	struct vsp_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++
++	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
++}
++
++static void vsp_buf_request_complete(struct vb2_buffer *vb)
++{
++	struct vsp_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++
++	v4l2_ctrl_request_complete(vb->req_obj.req, &ctx->hdl);
++}
++
++static int vsp_start_streaming(struct vb2_queue *vq, unsigned int count)
++{
++	struct vsp_ctx *ctx = vb2_get_drv_priv(vq);
++	struct device *dev = ctx->vsp->dev;
++
++	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
++		ctx->strom_groesse = PAGE_ALIGN(ctx->src_fmt.sizeimage + SZ_4K);
++		ctx->strom = dma_alloc_coherent(dev, ctx->strom_groesse, &ctx->strom_dma, GFP_KERNEL);
++		if (!ctx->strom)
++			goto fehler;
++		ctx->slice_nr = 0;
++	} else {
++		u32 y = ctx->dst_fmt.bytesperline * ctx->dst_fmt.height;
++
++		ctx->platz_groesse = PAGE_ALIGN(y * 3 / 2 + y / 256 * VSP_MB_BYTES);
++		ctx->platz = dma_alloc_coherent(dev, ctx->platz_groesse, &ctx->platz_dma, GFP_KERNEL);
++		if (!ctx->platz)
++			goto fehler;
++	}
++	return 0;
++
++fehler:
++	{
++		struct vb2_v4l2_buffer *vb;
++
++		while ((vb = V4L2_TYPE_IS_OUTPUT(vq->type) ?
++			     v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx) :
++			     v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx)))
++			v4l2_m2m_buf_done(vb, VB2_BUF_STATE_QUEUED);
++	}
++	return -ENOMEM;
++}
++
++static void vsp_stop_streaming(struct vb2_queue *vq)
++{
++	struct vsp_ctx *ctx = vb2_get_drv_priv(vq);
++	struct device *dev = ctx->vsp->dev;
++	struct vb2_v4l2_buffer *vb;
++
++	for (;;) {
++		vb = V4L2_TYPE_IS_OUTPUT(vq->type) ? v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx)
++						   : v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
++		if (!vb)
++			break;
++		v4l2_ctrl_request_complete(vb->vb2_buf.req_obj.req, &ctx->hdl);
++		v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
++	}
++	if (V4L2_TYPE_IS_OUTPUT(vq->type) && ctx->strom) {
++		dma_free_coherent(dev, ctx->strom_groesse, ctx->strom, ctx->strom_dma);
++		ctx->strom = NULL;
++	} else if (!V4L2_TYPE_IS_OUTPUT(vq->type) && ctx->platz) {
++		dma_free_coherent(dev, ctx->platz_groesse, ctx->platz, ctx->platz_dma);
++		ctx->platz = NULL;
++	}
++}
++
++static const struct vb2_ops vsp_qops = {
++	.queue_setup = vsp_queue_setup,
++	.buf_init = vsp_buf_init,
++	.buf_cleanup = vsp_buf_cleanup,
++	.buf_prepare = vsp_buf_prepare,
++	.buf_out_validate = vsp_buf_out_validate,
++	.buf_queue = vsp_buf_queue,
++	.buf_request_complete = vsp_buf_request_complete,
++	.start_streaming = vsp_start_streaming,
++	.stop_streaming = vsp_stop_streaming,
++};
++
++static int vsp_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_vq)
++{
++	struct vsp_ctx *ctx = priv;
++	int ret;
++
++	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
++	src_vq->io_modes = VB2_MMAP | VB2_DMABUF;
++	src_vq->drv_priv = ctx;
++	src_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	src_vq->ops = &vsp_qops;
++	src_vq->mem_ops = &vb2_dma_contig_memops;
++	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	src_vq->lock = &ctx->vsp->lock;
++	src_vq->dev = ctx->vsp->dev;
++	src_vq->supports_requests = true;
++	src_vq->requires_requests = true;
++	src_vq->subsystem_flags |= VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF;
++	ret = vb2_queue_init(src_vq);
++	if (ret)
++		return ret;
++
++	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF;
++	dst_vq->drv_priv = ctx;
++	dst_vq->buf_struct_size = sizeof(struct vsp_buf);
++	dst_vq->ops = &vsp_qops;
++	dst_vq->mem_ops = &vb2_dma_contig_memops;
++	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	dst_vq->lock = &ctx->vsp->lock;
++	dst_vq->dev = ctx->vsp->dev;
++	dst_vq->max_num_buffers = VSP_CAP_MAX;
++	return vb2_queue_init(dst_vq);
++}
++
++/* ------------------------------------------------------------------ */
++/* Steuerungen                                                        */
++
++static int vsp_try_ctrl(struct v4l2_ctrl *ctrl)
++{
++	if (ctrl->id == V4L2_CID_STATELESS_H264_SPS) {
++		const struct v4l2_ctrl_h264_sps *s = ctrl->p_new.p_h264_sps;
++
++		if (s->chroma_format_idc != 1 || s->bit_depth_luma_minus8 ||
++		    s->bit_depth_chroma_minus8)
++			return -EINVAL;
++		if (!(s->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY))
++			return -EINVAL;	/* nur Vollbilder */
++		if ((s->pic_width_in_mbs_minus1 + 1) * 16 > VSP_MAX_B ||
++		    (s->pic_height_in_map_units_minus1 + 1) * 16 > VSP_MAX_H)
++			return -EINVAL;
++	} else if (ctrl->id == V4L2_CID_STATELESS_H264_PPS) {
++		const struct v4l2_ctrl_h264_pps *p = ctrl->p_new.p_h264_pps;
++
++		if (p->flags & (V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE |	/* CABAC */
++				V4L2_H264_PPS_FLAG_TRANSFORM_8X8_MODE |
++				V4L2_H264_PPS_FLAG_WEIGHTED_PRED))
++			return -EINVAL;
++		if (p->num_slice_groups_minus1)
++			return -EINVAL;
++	}
++	return 0;
++}
++
++static const struct v4l2_ctrl_ops vsp_ctrl_ops = {
++	.try_ctrl = vsp_try_ctrl,
++};
++
++static const struct v4l2_ctrl_config vsp_ctrls[] = {
++	{ .id = V4L2_CID_STATELESS_H264_SPS, .ops = &vsp_ctrl_ops },
++	{ .id = V4L2_CID_STATELESS_H264_PPS, .ops = &vsp_ctrl_ops },
++	{ .id = V4L2_CID_STATELESS_H264_DECODE_PARAMS },
++	{ .id = V4L2_CID_STATELESS_H264_SLICE_PARAMS },
++	{
++		.id = V4L2_CID_STATELESS_H264_DECODE_MODE,
++		.min = V4L2_STATELESS_H264_DECODE_MODE_SLICE_BASED,
++		.max = V4L2_STATELESS_H264_DECODE_MODE_SLICE_BASED,
++		.def = V4L2_STATELESS_H264_DECODE_MODE_SLICE_BASED,
++	}, {
++		.id = V4L2_CID_STATELESS_H264_START_CODE,
++		.min = V4L2_STATELESS_H264_START_CODE_ANNEX_B,
++		.max = V4L2_STATELESS_H264_START_CODE_ANNEX_B,
++		.def = V4L2_STATELESS_H264_START_CODE_ANNEX_B,
++	}, {
++		.id = V4L2_CID_MPEG_VIDEO_H264_PROFILE,
++		.min = V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE,
++		.max = V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE,
++		.def = V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE,
++	},
++};
++
++static int vsp_ctrls_anlegen(struct vsp_ctx *ctx)
++{
++	unsigned int i;
++
++	v4l2_ctrl_handler_init(&ctx->hdl, ARRAY_SIZE(vsp_ctrls));
++	for (i = 0; i < ARRAY_SIZE(vsp_ctrls); i++)
++		v4l2_ctrl_new_custom(&ctx->hdl, &vsp_ctrls[i], NULL);
++	if (ctx->hdl.error) {
++		int ret = ctx->hdl.error;
++
++		v4l2_ctrl_handler_free(&ctx->hdl);
++		return ret;
++	}
++	ctx->fh.ctrl_handler = &ctx->hdl;
++	return v4l2_ctrl_handler_setup(&ctx->hdl);
++}
++
++/* ------------------------------------------------------------------ */
++/* Geraetedatei                                                       */
++
++static int vsp_open(struct file *file)
++{
++	struct vsp_dev *vsp = video_drvdata(file);
++	struct vsp_ctx *ctx;
++	int ret;
++
++	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++	ctx->vsp = vsp;
++	if (mutex_lock_interruptible(&vsp->lock)) {
++		kfree(ctx);
++		return -ERESTARTSYS;
++	}
++	v4l2_fh_init(&ctx->fh, &vsp->vdev);
++	ret = vsp_ctrls_anlegen(ctx);
++	if (ret)
++		goto weg;
++
++	ctx->src_fmt.width = 176;
++	ctx->src_fmt.height = 144;
++	vsp_src_pruefen(&ctx->src_fmt);
++	vsp_dst_aus_src(ctx);
++
++	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(vsp->m2m_dev, ctx, vsp_queue_init);
++	if (IS_ERR(ctx->fh.m2m_ctx)) {
++		ret = PTR_ERR(ctx->fh.m2m_ctx);
++		v4l2_ctrl_handler_free(&ctx->hdl);
++		goto weg;
++	}
++	v4l2_fh_add(&ctx->fh, file);
++	mutex_unlock(&vsp->lock);
++	return 0;
++
++weg:
++	v4l2_fh_exit(&ctx->fh);
++	mutex_unlock(&vsp->lock);
++	kfree(ctx);
++	return ret;
++}
++
++static int vsp_release(struct file *file)
++{
++	struct vsp_ctx *ctx = datei_ctx(file);
++	struct vsp_dev *vsp = ctx->vsp;
++
++	mutex_lock(&vsp->lock);
++	v4l2_fh_del(&ctx->fh, file);
++	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
++	v4l2_ctrl_handler_free(&ctx->hdl);
++	v4l2_fh_exit(&ctx->fh);
++	mutex_unlock(&vsp->lock);
++	kfree(ctx);
++	return 0;
++}
++
++static const struct v4l2_file_operations vsp_fops = {
++	.owner = THIS_MODULE,
++	.open = vsp_open,
++	.release = vsp_release,
++	.poll = v4l2_m2m_fop_poll,
++	.unlocked_ioctl = video_ioctl2,
++	.mmap = v4l2_m2m_fop_mmap,
++};
++
++static const struct media_device_ops vsp_media_ops = {
++	.req_validate = vb2_request_validate,
++	.req_queue = v4l2_m2m_request_queue,
++};
++
++/* ------------------------------------------------------------------ */
++/* Energie                                                            */
++
++static int vsp_rt_suspend(struct device *dev)
++{
++	struct vsp_dev *vsp = dev_get_drvdata(dev);
++
++	disable_irq(vsp->irq);
++	vsp_int_ruhe(vsp);
++	clk_disable_unprepare(vsp->clk_eb);
++	clk_disable_unprepare(vsp->clk_core);
++	return 0;
++}
++
++static int vsp_rt_resume(struct device *dev)
++{
++	struct vsp_dev *vsp = dev_get_drvdata(dev);
++	int ret;
++
++	ret = clk_prepare_enable(vsp->clk_core);
++	if (ret)
++		return ret;
++	ret = clk_prepare_enable(vsp->clk_eb);
++	if (ret) {
++		clk_disable_unprepare(vsp->clk_core);
++		return ret;
++	}
++	vsp_int_ruhe(vsp);
++	vsp->frisch = true;
++	enable_irq(vsp->irq);
++	return 0;
++}
++
++static const struct dev_pm_ops vsp_pm_ops = {
++	RUNTIME_PM_OPS(vsp_rt_suspend, vsp_rt_resume, NULL)
++};
++
++/*
++ * Schutzzone am Ende des IOMMU-Fensters: der Bitleser liest ueber das Pufferende hinaus voraus;
++ * ein Zugriff ausserhalb des Fensters haengt den AXI-Bus auf (DECODER.md 29.11.). Das oberste
++ * Stueck des Fensters wird deshalb mit einer einzigen Nullseite belegt.
++ */
++static void vsp_schutz(struct vsp_dev *vsp)
++{
++	unsigned int n = schutz_mib * (SZ_1M / PAGE_SIZE), i;
++	struct scatterlist *sg;
++
++	if (!schutz_mib || !iommu_get_domain_for_dev(vsp->dev))
++		return;
++	if (pm_runtime_resume_and_get(vsp->dev))
++		return;
++	vsp->schutz_seite = alloc_page(GFP_KERNEL | __GFP_ZERO | GFP_DMA32);
++	if (!vsp->schutz_seite)
++		goto aus;
++	if (sg_alloc_table(&vsp->schutz_sgt, n, GFP_KERNEL))
++		goto weg_seite;
++	for_each_sgtable_sg(&vsp->schutz_sgt, sg, i)
++		sg_set_page(sg, vsp->schutz_seite, PAGE_SIZE, 0);
++	if (dma_map_sgtable(vsp->dev, &vsp->schutz_sgt, DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC)) {
++		sg_free_table(&vsp->schutz_sgt);
++		goto weg_seite;
++	}
++	vsp->schutz_an = true;
++	dev_dbg(vsp->dev, "Schutzzone ab IOVA %pad\n", &sg_dma_address(vsp->schutz_sgt.sgl));
++	goto aus;
++
++weg_seite:
++	__free_page(vsp->schutz_seite);
++	vsp->schutz_seite = NULL;
++aus:
++	pm_runtime_put_sync(vsp->dev);
++}
++
++static void vsp_schutz_weg(struct vsp_dev *vsp)
++{
++	if (!vsp->schutz_an)
++		return;
++	if (!pm_runtime_resume_and_get(vsp->dev)) {
++		dma_unmap_sgtable(vsp->dev, &vsp->schutz_sgt, DMA_BIDIRECTIONAL,
++				  DMA_ATTR_SKIP_CPU_SYNC);
++		pm_runtime_put_sync(vsp->dev);
++	}
++	sg_free_table(&vsp->schutz_sgt);
++	__free_page(vsp->schutz_seite);
++	vsp->schutz_an = false;
++}
++
++/* ------------------------------------------------------------------ */
++/* Treiber                                                            */
++
++static int vsp_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct resource *res;
++	struct vsp_dev *vsp;
++	int ret;
++
++	vsp = devm_kzalloc(dev, sizeof(*vsp), GFP_KERNEL);
++	if (!vsp)
++		return -ENOMEM;
++	vsp->dev = dev;
++	mutex_init(&vsp->lock);
++	INIT_DELAYED_WORK(&vsp->wachhund, vsp_wachhund);
++	vsp_tabelle_bauen(vsp->tabelle);
++
++	/* das Fenster beginnt mit den IOMMU-Registern, die sprd-iommu schon belegt hat */
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -ENODEV;
++	vsp->base = devm_ioremap(dev, res->start, resource_size(res));
++	if (!vsp->base)
++		return -ENOMEM;
++
++	vsp->clk_eb = devm_clk_get(dev, "enable");
++	if (IS_ERR(vsp->clk_eb))
++		return dev_err_probe(dev, PTR_ERR(vsp->clk_eb), "Takt enable\n");
++	vsp->clk_core = devm_clk_get(dev, "core");
++	if (IS_ERR(vsp->clk_core))
++		return dev_err_probe(dev, PTR_ERR(vsp->clk_core), "Takt core\n");
++	vsp->rst_core = devm_reset_control_get_exclusive(dev, "core");
++	if (IS_ERR(vsp->rst_core))
++		return dev_err_probe(dev, PTR_ERR(vsp->rst_core), "Reset core\n");
++	vsp->rst_global = devm_reset_control_get_exclusive(dev, "global");
++	if (IS_ERR(vsp->rst_global))
++		return dev_err_probe(dev, PTR_ERR(vsp->rst_global), "Reset global\n");
++
++	vsp->irq = platform_get_irq(pdev, 0);
++	if (vsp->irq < 0)
++		return vsp->irq;
++	ret = devm_request_irq(dev, vsp->irq, vsp_irq, IRQF_NO_AUTOEN, dev_name(dev), vsp);
++	if (ret)
++		return dev_err_probe(dev, ret, "Interrupt %d\n", vsp->irq);
++
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return dev_err_probe(dev, ret, "DMA-Maske\n");
++	dma_set_max_seg_size(dev, UINT_MAX);	/* jeder Puffer ein IOVA-Stueck */
++
++	platform_set_drvdata(pdev, vsp);
++	pm_runtime_set_autosuspend_delay(dev, 500);
++	pm_runtime_use_autosuspend(dev);
++	ret = devm_pm_runtime_enable(dev);
++	if (ret)
++		return ret;
++
++	vsp_schutz(vsp);
++
++	ret = v4l2_device_register(dev, &vsp->v4l2_dev);
++	if (ret)
++		goto weg_schutz;
++
++	vsp->m2m_dev = v4l2_m2m_init(&vsp_m2m_ops);
++	if (IS_ERR(vsp->m2m_dev)) {
++		ret = PTR_ERR(vsp->m2m_dev);
++		goto weg_v4l2;
++	}
++
++	vsp->mdev.dev = dev;
++	strscpy(vsp->mdev.model, VSP_NAME, sizeof(vsp->mdev.model));
++	strscpy(vsp->mdev.bus_info, "platform:" VSP_NAME, sizeof(vsp->mdev.bus_info));
++	media_device_init(&vsp->mdev);
++	vsp->mdev.ops = &vsp_media_ops;
++	vsp->v4l2_dev.mdev = &vsp->mdev;
++
++	vsp->vdev.fops = &vsp_fops;
++	vsp->vdev.ioctl_ops = &vsp_ioctl_ops;
++	vsp->vdev.minor = -1;
++	vsp->vdev.release = video_device_release_empty;
++	vsp->vdev.lock = &vsp->lock;
++	vsp->vdev.v4l2_dev = &vsp->v4l2_dev;
++	vsp->vdev.vfl_dir = VFL_DIR_M2M;
++	vsp->vdev.device_caps = V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING;
++	strscpy(vsp->vdev.name, VSP_NAME, sizeof(vsp->vdev.name));
++	video_set_drvdata(&vsp->vdev, vsp);
++
++	ret = video_register_device(&vsp->vdev, VFL_TYPE_VIDEO, -1);
++	if (ret)
++		goto weg_m2m;
++	ret = v4l2_m2m_register_media_controller(vsp->m2m_dev, &vsp->vdev,
++						 MEDIA_ENT_F_PROC_VIDEO_DECODER);
++	if (ret)
++		goto weg_video;
++	ret = media_device_register(&vsp->mdev);
++	if (ret)
++		goto weg_mc;
++
++	dev_info(dev, "bereit: %s (H.264 Baseline, bis %ux%u)\n",
++		 video_device_node_name(&vsp->vdev), VSP_MAX_B, VSP_MAX_H);
++	return 0;
++
++weg_mc:
++	v4l2_m2m_unregister_media_controller(vsp->m2m_dev);
++weg_video:
++	video_unregister_device(&vsp->vdev);
++weg_m2m:
++	media_device_cleanup(&vsp->mdev);
++	v4l2_m2m_release(vsp->m2m_dev);
++weg_v4l2:
++	v4l2_device_unregister(&vsp->v4l2_dev);
++weg_schutz:
++	vsp_schutz_weg(vsp);
++	return ret;
++}
++
++static void vsp_remove(struct platform_device *pdev)
++{
++	struct vsp_dev *vsp = platform_get_drvdata(pdev);
++
++	media_device_unregister(&vsp->mdev);
++	v4l2_m2m_unregister_media_controller(vsp->m2m_dev);
++	video_unregister_device(&vsp->vdev);
++	media_device_cleanup(&vsp->mdev);
++	cancel_delayed_work_sync(&vsp->wachhund);
++	v4l2_m2m_release(vsp->m2m_dev);
++	v4l2_device_unregister(&vsp->v4l2_dev);
++	vsp_schutz_weg(vsp);
++	pm_runtime_dont_use_autosuspend(&pdev->dev);
++}
++
++static const struct of_device_id vsp_of_match[] = {
++	{ .compatible = "sprd,ums9230-vsp" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, vsp_of_match);
++
++static struct platform_driver vsp_driver = {
++	.probe = vsp_probe,
++	.remove = vsp_remove,
++	.driver = {
++		.name = VSP_NAME,
++		.of_match_table = vsp_of_match,
++		.pm = pm_ptr(&vsp_pm_ops),
++	},
++};
++module_platform_driver(vsp_driver);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("Unisoc UMS9230 VSP: V4L2-Stateless-Decoder fuer H.264 Baseline");
+-- 
+2.43.0
+
