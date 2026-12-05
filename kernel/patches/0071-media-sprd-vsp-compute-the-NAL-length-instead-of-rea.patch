@@ -1,0 +1,74 @@
+From 6179dad9b0378a757ddd141a6fffb715caea77ba Mon Sep 17 00:00:00 2001
+From: EberhartLeberhart <EberhartLeberhart@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:11:53 +0100
+Subject: [PATCH] media: sprd: vsp: compute the NAL length instead of reading
+ BSM+0x38
+
+With one macroblock row per slice (9 slices in a 176x144 frame) the
+length the bitstream unit reports in BSM+0x38 after the start code search
+is too short, and the VSP stops before the end of the slice. Compute the
+length from the buffer instead (payload minus start code and trailing
+zero bytes), as the Python reference decoder does.
+
+Add a "protokoll" module parameter that logs both values per slice.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../media/platform/sprd/vsp/sprd-vsp-dec.c    | 20 ++++++++++++++++---
+ 1 file changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/media/platform/sprd/vsp/sprd-vsp-dec.c b/drivers/media/platform/sprd/vsp/sprd-vsp-dec.c
+index 6bc35dbfc..15acea055 100644
+--- a/drivers/media/platform/sprd/vsp/sprd-vsp-dec.c
++++ b/drivers/media/platform/sprd/vsp/sprd-vsp-dec.c
+@@ -92,6 +92,10 @@ module_param(kopf_mit_nal, bool, 0644);
+ MODULE_PARM_DESC(kopf_mit_nal,
+ 		 "header_bit_size zaehlt das NAL-Kopfbyte mit (GStreamer, FFmpeg; Standard: ja)");
+ 
++static bool protokoll;
++module_param(protokoll, bool, 0644);
++MODULE_PARM_DESC(protokoll, "je Slice eine Zeile ins Kernel-Protokoll (Fehlersuche)");
++
+ static unsigned int schutz_mib = 32;
+ module_param(schutz_mib, uint, 0444);
+ MODULE_PARM_DESC(schutz_mib, "Schutzzone am Ende des IOMMU-Fensters in MiB (0 = aus)");
+@@ -476,7 +480,7 @@ static int vsp_h264_slice(struct vsp_ctx *ctx, struct vb2_v4l2_buffer *src,
+ 		s32 poc;
+ 		dma_addr_t y, mb;
+ 	} liste[VSP_LISTE_MAX];
+-	u32 wmb, hmb, mbs, fm, qp, sc, nal_laenge = 0, n_dpb = 0, n_liste = 0, i, o;
++	u32 wmb, hmb, mbs, fm, qp, sc, nal_laenge = 0, nal_selbst, n_dpb = 0, n_liste = 0, i, o;
+ 	u32 groesse_y = ctx->dst_fmt.bytesperline * ctx->dst_fmt.height;
+ 	dma_addr_t y;
+ 	bool p;
+@@ -514,6 +518,10 @@ static int vsp_h264_slice(struct vsp_ctx *ctx, struct vb2_v4l2_buffer *src,
+ 	sc = vsp_startcode(ctx->strom, n);
+ 	if (!sc)
+ 		return -EINVAL;
++	/* NAL-Laenge selbst: ohne Startcode und ohne angehaengte Nullbytes (wie eigen, DECODER.md) */
++	nal_selbst = n - sc;
++	while (nal_selbst && !daten[sc + nal_selbst - 1])
++		nal_selbst--;
+ 
+ 	/* Referenzliste 0: Nummer = Puffernummer des Capture-Puffers */
+ 	for (i = 0; i < V4L2_H264_NUM_DPB_ENTRIES; i++)
+@@ -565,8 +573,14 @@ static int vsp_h264_slice(struct vsp_ctx *ctx, struct vb2_v4l2_buffer *src,
+ 		dev_dbg(vsp->dev, "Bitleser: %d\n", ret);
+ 		return ret;
+ 	}
+-	if (!nal_laenge)
+-		nal_laenge = n - sc;
++	if (protokoll)
++		dev_info(vsp->dev, "Slice %u (MB %u): NAL %u Byte, BSM+0x38 meldet %u, Kopf %u Bit\n",
++			 ctx->slice_nr, fm, nal_selbst, nal_laenge, sl->header_bit_size);
++	/*
++	 * BSM+0x38 ist bei sehr kurzen Slices (eine Makroblock-Zeile) zu klein; mit dem Wert hoert
++	 * der VSP vor dem Slice-Ende auf (v_slices9, 05.12.). Deshalb die selbst berechnete Laenge.
++	 */
++	nal_laenge = nal_selbst;
+ 
+ 	for (i = 0; i < TABELLE_N; i++)
+ 		vsp_w(vsp, TABELLE + 4 * i, vsp->tabelle[i]);
+-- 
+2.43.0
+
