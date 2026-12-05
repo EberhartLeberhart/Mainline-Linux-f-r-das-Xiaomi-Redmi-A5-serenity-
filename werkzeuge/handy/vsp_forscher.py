@@ -1198,8 +1198,11 @@ def eigen(reg, fd, video, breite, hoehe, spurdatei):
         reg.w(GLB + 0x28, 0)
         reg.w(GLB + 0x20, 4)
         ok = bitleser(strom, sgr, sc, x['kopf'])
-        for i, w in enumerate(tab):
-            reg.w(0x3000 + 4 * i, w)
+        # Die Bibliothek schreibt die Tabelle nur beim ersten Slice eines Bildes (Spur v_slices9);
+        # VSP_TAB_EINMAL=1 macht es genauso
+        if x['fm'] == 0 or os.environ.get('VSP_TAB_EINMAL') != '1':
+            for i, w in enumerate(tab):
+                reg.w(0x3000 + 4 * i, w)
         reg.w(GLB + 0x28, 0)
         reg.w(GLB + 0x88, a[0] >> 4)
         reg.w(GLB + 0x8c, (a[0] + groesse_y) >> 4)
@@ -1362,7 +1365,8 @@ def main():
         elif befehl == 'nachspielen':
             print('Ruhezustand: %s' % zustand(reg))
             nachspielen(reg, fd, sys.argv[2] if len(sys.argv) > 2 else '/root/slicekopf/v_grund.h264',
-                        sys.argv[3] if len(sys.argv) > 3 else '/srv/vsp-android/test/spur.txt')
+                        sys.argv[3] if len(sys.argv) > 3 else '/srv/vsp-android/test/spur.txt',
+                        int(sys.argv[4]) if len(sys.argv) > 4 else 10)
         elif befehl == 'wiedergabe':
             print('Ruhezustand: %s' % zustand(reg))
             wiedergabe(reg, fd, sys.argv[2] if len(sys.argv) > 2 else '/root/slicekopf/v_grund.h264',

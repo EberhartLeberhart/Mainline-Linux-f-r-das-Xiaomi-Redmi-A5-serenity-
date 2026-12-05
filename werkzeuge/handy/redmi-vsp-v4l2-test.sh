@@ -60,6 +60,7 @@ sys.exit(0 if n and gleich == n else 1)
 PY
 }
 
+geklappt=
 for nal in 1 0; do
 	echo "$nal" > "$PARAM"
 	echo "--- header_bit_size mit NAL-Kopf: $nal"
@@ -68,7 +69,10 @@ for nal in 1 0; do
 		video/x-raw,format=NV12 ! filesink location="$AUS"
 	if vergleichen; then
 		echo "Treiber arbeitet mit kopf_mit_nal=$nal"
+		geklappt=$nal
 		break
 	fi
 	dmesg | grep sprd-vsp-dec | tail -5
 done
+# danach wieder den richtigen Wert (GStreamer/FFmpeg zaehlen das NAL-Kopfbyte mit)
+echo "${geklappt:-1}" > "$PARAM"

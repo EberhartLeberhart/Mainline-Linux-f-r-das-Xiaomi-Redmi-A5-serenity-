@@ -763,3 +763,31 @@ Offene Punkte:
 - POC 0x1050/54/58: bisher stets gleich; bei POC-Typ 0 mit getrennten Halbbild-POCs unbekannt.
 
 Test: `werkzeuge/handy/redmi-vsp-v4l2-test.sh [VIDEO] [REFERENZ-ORDNER]` (GStreamer `v4l2slh264dec`).
+
+## 05.12.: Mehrere Slices pro Bild, Software-Referenz, Grenze bei kleinen Slices
+
+Unabhängige Referenz: `openh264dec` (GStreamer, plugins-bad). Gegenprobe k720: Software =
+Android-Ausgabe 30/30, also bitgenau und als Referenz brauchbar.
+
+| Video | Slices | Treiber (V4L2) | `eigen` | Bibliothek (`nachspielen`) | Software |
+|---|---|---|---|---|---|
+| k720 1280×720 | 1 | = Software 30/30 | = | = | Referenz |
+| v_slices4 176×144 | 4 × 25 MB | = Software 10/10 ✅ | = | – | Referenz |
+| v_slices9 176×144 | 9 × 12 MB | ≠ | ≠ | **= `eigen` 10/10**, ≠ Software | Referenz |
+
+Bei v_slices9 macht schon die nachgespielte **Hersteller-Bibliothek** dieselben Fehler: ab Slice 1
+ein Dreieck falscher Makroblöcke von rechts oben nach links unten (Intra-Vorhersage über eine
+Slice-Grenze hinweg, Fortpflanzung über den Nachbarn „rechts oben“). Unser Ablauf ist also
+richtig; das ist eine Grenze von VSP bzw. Bibliothek. Ein Slice pro Bild (Normalfall) und große
+Slices sind bitgenau. Wo die Grenze genau liegt (Slice-Länge im Verhältnis zur Bildbreite?), ist
+offen und ließe sich mit eigenen Testvideos eingrenzen.
+
+Weitere Befunde dabei:
+
+- Die Bibliothek schreibt die Tabelle +0x3000 nur beim ersten Slice eines Bildes; ob wir sie bei
+  jedem Slice schreiben, ändert nichts (`VSP_TAB_EINMAL=1` in `eigen`).
+- BSM+0x38 meldet auch bei kurzen Slices die richtige NAL-Länge (Patch 0071 rechnet sie trotzdem
+  selbst aus; Modulparameter `protokoll=1` schreibt beide Werte je Slice ins Kernel-Protokoll).
+- Slice-Kopflängen: GStreamer (`header_bit_size` − 8) und `eigen` gleich.
+- `nachspielen VIDEO SPUR ANZAHL` spielt jetzt beliebig viele Slices nach (Ausgabe je Slice
+  `/root/wiedergabe_NNN.nv12`).
