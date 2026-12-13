@@ -26,6 +26,9 @@ unter `/usr/local/sbin/`, die Dienste unter `/etc/systemd/system/`, die Einstell
 | `schlank.sh` | alle ARM64-Plattformen außer Unisoc abschalten (kleiner Kernel, passt in den Ladebereich des Bootloaders) |
 | `kernel_logo.py` | beliebiges Bild in ein Kernel-Startlogo umwandeln (die Ziege) |
 | `redmi_logo.py` | Startlogo des Bootloaders (`logo.bin`) aus- und einpacken |
+| `vsp_slice_videos.sh` | Video-Decoder: Testvideos 176×144 mit fester Slice-Größe (6 … 99 Makroblöcke) erzeugen und aufs Handy nach `/root/grenze` kopieren |
+| `vsp_slice_gegenprobe.sh` | Video-Decoder: Treiber, openh264 und FFmpeg an denselben Videos vergleichen, mit und ohne Entblockungsfilter |
+| `vsp_slice_bibliothek.sh` | Video-Decoder: dieselben Videos live mit der Hersteller-Bibliothek in der privaten Chroot dekodieren und mit FFmpeg vergleichen (braucht `redmi_vsp_drv`) |
 
 ## `handy/` – Dienste und Werkzeuge auf dem Handy
 
@@ -45,6 +48,7 @@ unter `/usr/local/sbin/`, die Dienste unter `/etc/systemd/system/`, die Einstell
 | `kbc.py` | trusty-Dienst `kernelbootcp` (Sensorhub-Freigabe): `ddr`, `pruefen`, `zustand`, `laeuft`; nur das Sensorhub-Bit, nie das Modem |
 | `vsp_forscher.py` | Video-Decoder erforschen: steuert die Bitstrom-Einheit direkt über das `mmap` der Register von `/dev/sprd_vsp` (Treiber aus `kernel/vsp`). `karte`, `lesetest`, `wie_bib`, `bits`, `ueberlauf`, `abstand`, `zweimal`, `satzende`; jeder Versuch gibt den Bus danach wieder frei. Nur Register, deren Bedeutung bekannt ist. Ergebnisse in [DECODER.md](../DECODER.md) |
 | `vsp-varianten.sh` | Variantenmessung für den Video-Decoder: dekodiert mehrere Testvideos (`v_*.h264`, 176×144) mit Software als Maßstab und mit Hardware unter Mitschnitt (Treiber mit `mitschnitt=1`), zählt bitgleiche Bilder, legt je Video `ms_<name>.txt` ab und stellt `test.h264` wieder her |
+| `redmi-vsp-slice-grenze.sh` | Video-Decoder: dekodiert `/root/grenze/s*.h264` (176×144, feste Slice-Größe) mit dem V4L2-Treiber und mit openh264, vergleicht Bild für Bild und nennt die ersten falschen Makroblöcke |
 | `30-wlan0.network` | WLAN holt per DHCP eine Adresse (Metrik 600, USB-Netz bleibt bevorzugt) |
 | `redmi-usb-gadget.sh` + `.service` | USB-Gerät: Netz (NCM) + serielle Konsole (ACM), meldet jeden Schritt im Kernel-Log (05.11. ins Repo, läuft seit 27.09.) |
 | `10-usb0.network` | USB-Netz: Handy 192.168.7.2, PC 192.168.7.1 als Gateway (systemd-networkd, `/etc/systemd/network/`) |
