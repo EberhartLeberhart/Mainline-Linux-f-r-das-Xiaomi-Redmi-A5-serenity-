@@ -832,3 +832,19 @@ Ergebnis:
 Praktisch: Videos mit einem Slice je Bild oder zeilenweisen Slices (der Normalfall) dekodiert der
 Treiber bitgenau. Für Slices mitten in einer Zeile soll der Treiber das erkennen und melden
 (nächster Schritt), statt still falsche Bilder zu liefern.
+
+### Patch 0072: Slices mitten in einer Zeile erkennen und melden
+
+Beginnt ein Slice nicht am Anfang einer Makroblockzeile (`first_mb_in_slice % Breite ≠ 0`),
+dekodiert der Treiber weiter, schreibt aber einmal eine Warnung ins Kernel-Protokoll und gibt das
+fertige Bild als fehlerhaft zurück (`VB2_BUF_STATE_ERROR`, für Programme `V4L2_BUF_FLAG_ERROR`).
+
+Test 13.12. (Handy 2): k720 weiter 30/30 ✅, s11/s22/s99 weiter 10/10 ✅, Warnung genau einmal ✅
+(`Slice beginnt mitten in einer Makroblockzeile (MB 6, Breite 11) …`).
+
+GStreamer 1.24 (`v4l2slh264dec`) gibt die markierten Bilder trotzdem aus, ohne Meldung: Es wertet
+`V4L2_BUF_FLAG_ERROR` beim Abholen nicht aus (Quelle `gstv4l2decoder.c`, nur ein fehlgeschlagenes
+`VIDIOC_DQBUF` gilt als Fehler). Das ist eine Lücke in GStreamer, nicht im Treiber. Nicht direkt
+nachgemessen ist, dass die Markierung im Programm ankommt ❓ (kein Ftrace im Kernel); nach dem
+Ablauf in `v4l2-mem2mem` muss sie es, weil GStreamer den letzten Slice eines Bildes ohne
+`HOLD_CAPTURE_BUF` schickt.

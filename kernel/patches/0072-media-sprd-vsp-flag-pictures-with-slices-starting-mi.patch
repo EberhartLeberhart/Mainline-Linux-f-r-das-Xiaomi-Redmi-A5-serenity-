@@ -1,0 +1,75 @@
+From ab02dcebcb397c94076925f9bde1f0d2a2a8dfa5 Mon Sep 17 00:00:00 2001
+From: EberhartLeberhart <eberhartleberhart585@gmail.com>
+Date: Sun, 13 Dec 2026 20:40:43 +0100
+Subject: [PATCH] media: sprd: vsp: flag pictures with slices starting mid-row
+ as errors
+
+The VSP does not decode a picture correctly when a slice starts in the
+middle of a macroblock row (first_mb_in_slice not a multiple of the
+picture width in macroblocks). The vendor library shows the same
+corruption, so this is a hardware/firmware limit, not a driver bug.
+Pictures whose slices all start at the beginning of a row decode
+bit-exact.
+
+Keep decoding such slices, but warn once and return the capture buffer
+with VB2_BUF_STATE_ERROR instead of silently delivering a corrupted
+picture.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01W8YQkFAqgbw689knydrHtG
+---
+ drivers/media/platform/sprd/vsp/sprd-vsp-dec.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/drivers/media/platform/sprd/vsp/sprd-vsp-dec.c b/drivers/media/platform/sprd/vsp/sprd-vsp-dec.c
+index 15acea0..a6ea3ac 100644
+--- a/drivers/media/platform/sprd/vsp/sprd-vsp-dec.c
++++ b/drivers/media/platform/sprd/vsp/sprd-vsp-dec.c
+@@ -142,6 +142,7 @@ struct vsp_ctx {
+ 	size_t platz_groesse;
+ 
+ 	unsigned int slice_nr;
++	bool mitten;		/* ein Slice dieses Bildes beginnt mitten in einer MB-Zeile */
+ };
+ 
+ struct vsp_buf {
+@@ -554,6 +555,19 @@ static int vsp_h264_slice(struct vsp_ctx *ctx, struct vb2_v4l2_buffer *src,
+ 	}
+ 
+ 	ctx->slice_nr = fm ? ctx->slice_nr + 1 : 0;
++	/*
++	 * Beginnt ein Slice nicht am Anfang einer Makroblockzeile, dekodiert der VSP das Bild
++	 * falsch (die Hersteller-Bibliothek ebenso, DECODER.md 13.12.). Dekodiert wird trotzdem,
++	 * das fertige Bild aber als fehlerhaft gemeldet statt still falsch geliefert.
++	 */
++	if (!fm)
++		ctx->mitten = false;
++	if (fm % wmb) {
++		ctx->mitten = true;
++		dev_warn_once(vsp->dev,
++			      "Slice beginnt mitten in einer Makroblockzeile (MB %u, Breite %u): vom VSP nicht unterstuetzt, Bild wird als fehlerhaft gemeldet\n",
++			      fm, wmb);
++	}
+ 	qp = 26 + pps->pic_init_qp_minus26 + sl->slice_qp_delta;
+ 	poc = min(dec->top_field_order_cnt, dec->bottom_field_order_cnt);
+ 	y = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
+@@ -668,6 +682,8 @@ static void vsp_fertig(struct vsp_dev *vsp, enum vb2_buffer_state zustand)
+ 
+ 	pm_runtime_mark_last_busy(vsp->dev);
+ 	pm_runtime_put_autosuspend(vsp->dev);
++	if (ctx && ctx->mitten && zustand == VB2_BUF_STATE_DONE)
++		zustand = VB2_BUF_STATE_ERROR;
+ 	if (ctx)
+ 		v4l2_m2m_buf_done_and_job_finish(vsp->m2m_dev, ctx->fh.m2m_ctx, zustand);
+ }
+@@ -969,6 +985,7 @@ static int vsp_start_streaming(struct vb2_queue *vq, unsigned int count)
+ 		if (!ctx->strom)
+ 			goto fehler;
+ 		ctx->slice_nr = 0;
++		ctx->mitten = false;
+ 	} else {
+ 		u32 y = ctx->dst_fmt.bytesperline * ctx->dst_fmt.height;
+ 
+-- 
+2.43.0
+
