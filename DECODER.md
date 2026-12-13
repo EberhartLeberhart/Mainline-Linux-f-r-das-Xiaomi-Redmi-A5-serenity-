@@ -791,3 +791,44 @@ Weitere Befunde dabei:
 - Slice-Kopflängen: GStreamer (`header_bit_size` − 8) und `eigen` gleich.
 - `nachspielen VIDEO SPUR ANZAHL` spielt jetzt beliebig viele Slices nach (Ausgabe je Slice
   `/root/wiedergabe_NNN.nv12`).
+
+## 13.12.: Grenze gefunden – Slices müssen am Zeilenanfang beginnen
+
+Eigene Testvideos 176×144 (11 × 9 Makroblöcke), 10 Bilder, Baseline, je Video eine feste
+Slice-Größe (`x264 slice-max-mbs`), erzeugt mit `werkzeuge/pc/vsp_slice_videos.sh`. Verglichen mit
+`werkzeuge/handy/redmi-vsp-slice-grenze.sh`, `werkzeuge/pc/vsp_slice_gegenprobe.sh` und
+`werkzeuge/pc/vsp_slice_bibliothek.sh` (Handy 2, Kernel `3815c63`, Treiber mit Patch 0071).
+
+| Slice-Größe (MB) | 6 | 10 | 11 | 12 | 13 | 16 | 20 | 22 | 23 | 24 | 25 | 33 | 99 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Treiber = openh264 (von 10) | 0 | 0 | **10** | 0 | 0 | 0 | 0 | **10** | 0 | 0 | 0 | **10** | **10** |
+
+Gegenproben:
+
+| Video | Treiber = FFmpeg | openh264 = FFmpeg | Bibliothek live = FFmpeg | Treiber = Bibliothek |
+|---|---|---|---|---|
+| s12 | 0/10 | 10/10 | 0/10 | 9/10 |
+| s22 | 10/10 | 10/10 | 10/10 | 10/10 |
+| s25 | 0/10 | 10/10 | – | – |
+| d12 (ohne Entblocken) | 0/10 | 10/10 | 0/10 | 9/10 |
+| d25 (ohne Entblocken) | 0/10 | 10/10 | – | – |
+
+Ergebnis:
+
+- **Bitgleich nur, wenn jeder Slice am Anfang einer Makroblockzeile beginnt** (Slice-Größe ein
+  Vielfaches der Bildbreite in MB, oder ein Slice je Bild). Die Länge der Slices spielt keine Rolle;
+  die Vermutungen „kürzer als 2 Zeilen“ und „Beginn in Spalte 1“ sind widerlegt.
+- Am Entblockungsfilter liegt es nicht (d12/d25 ohne Filter genauso falsch).
+- openh264 stimmt mit FFmpeg überein und taugt als Referenz.
+- **Die Hersteller-Bibliothek macht es live ebenso falsch** (nicht nur nachgespielt). Es ist also
+  eine Grenze von VSP bzw. Bibliothek, kein Fehler unseres Treibers. Unser Treiber trifft die
+  Bibliothek in 9 von 10 Bildern; das eine abweichende Bild ist noch nicht angesehen ❓.
+- Die ersten falschen Makroblöcke liegen schon im Slice davor, immer in Spalte 0 ❓ – als schriebe
+  der VSP den nächsten Slice ab Zeilenanfang statt ab seiner Spalte.
+- Widerspruch zum 05.12.: v_slices4 war damals bitgleich. ❓ Vermutlich lagen dessen Slices doch
+  auf Zeilengrenzen (x264 `slices=N` teilt nach Zeilen); die Angabe „4 × 25 MB“ war gerechnet,
+  nicht gemessen.
+
+Praktisch: Videos mit einem Slice je Bild oder zeilenweisen Slices (der Normalfall) dekodiert der
+Treiber bitgenau. Für Slices mitten in einer Zeile soll der Treiber das erkennen und melden
+(nächster Schritt), statt still falsche Bilder zu liefern.
