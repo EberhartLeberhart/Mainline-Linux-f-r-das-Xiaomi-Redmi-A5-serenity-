@@ -248,6 +248,46 @@ bzw. `sipa_eth`-Schnittstelle.
 **Offen bei mu300 (und damit auch bei uns zu erwarten):** Der AT-Kanal verstummt 20–60 s nach dem ersten Befehl;
 Verdacht auf den `refnotify`-Zeitkanal. Also ein belastbarer Startpunkt, kein fertiges Rezept.
 
+## 25.12.: Modem über trusty laden und freigeben (ohne `modem_control`)
+
+Werkzeug `werkzeuge/handy/redmi-modem.py` (eigene Umsetzung, auf Handy 2 / Variante 6 getestet, **ohne SIM**):
+
+| Befehl | Was es tut |
+|---|---|
+| `plan` | nur lesen: cpcmdline, MECP-Ladeplan, Fußzeilen, NV-Größen, reservierter Speicher, Prüftabelle |
+| `laden` | Firmware, DSPs, cpcmdline, Startcode und NV 1:1 ins RAM, alles zurückgelesen (nur in erlaubte Fenster) |
+| `zustand` | nur lesen: geladene Bereiche vs. Original, Steuerregister, trusty-Protokoll, fremde Blöcke |
+| `starten` | trusty `UNLOCK_DDR` (Ladeart 2) → `laden` → trusty `VERIFY_ALL` |
+
+**Erkenntnisse:**
+
+- **cpcmdline** kommt vom Bootloader: Er schreibt alle Parameter nach `/chosen/bootargs` (unser Kernel ignoriert sie
+  wegen `CMDLINE_FORCE=y`, lesbar bleiben sie). `modem_control` nimmt den Block von `modem=` bis einschließlich
+  `cpcmdline=end` (Belege: einzige Meldungen `cmdline 'modem=' is not exist` / `'cpcmdline=end' is not exist`).
+  Inhalt u. a. `ltemode=lcsfb rfboard.id=… rfhw.id=… crystal=6 pcbaconfig=… sku.name=…` – pro Handy verschieden.
+- **Slot:** beide Handys laufen auf Slot `_b` (`sprdboot.slot_suffix`); Abbilder also aus `l_modem_b` usw.
+- **NV-Format:** Kopf 0x200 Byte (`u32 0x4E56`, `u32 Länge`, `u32 Prüfsumme`, `u32 Version 0x65`), Daten ab 0x200,
+  Prüfsumme = 16-Bit-Einerkomplement-Summe (wie IP). Ins RAM kommen nur die Daten (runtimenv-Länge `0x120000` = Fenster).
+  Kopie 1 und 2 waren identisch. `deltanv` hat Abschnitte `hw_ver00`…`hw_ver06` (Text); die Modem-Firmware kennt
+  `hw_ver`/`deltanv`/`rfboard` selbst – wir laden deltanv ganz (≈ 51 KB) ❓.
+- **Speicher:** `sipc-mem 0x87800000` im MECP-Kopf ist nur die Untergrenze von `all_range`; Android reserviert dort
+  nichts (`wcn-mem` = 8 MB). Kein Gerätebaum-Patch nötig.
+- **trusty-Prüftabelle:** Einträge Modem/ldsp/gdsp je `Adresse, Länge = Abbildlänge = MECP-Fenster`, AVB-Fußzeile,
+  Name `l_modem`/`l_ldsp`/`l_gdsp`. trusty prüft damit: `l_modem_avb_slot_verify result is OK`, danach ldsp und gdsp.
+- **Freigabe:** `kbc_start_cp() enter MODEM_IMG` löst nacheinander (je 50 ms): shutdown (`0x330`: `3010101→1010101`),
+  deepsleep (`0x818`: `86→84`), sysreset (`0xb98`: `4800→4000`), corereset (AON `0x174`: `400→0`) – genau die
+  Startfolge des Kernel-Treibers. `SEC_KBC_START_CP ret = 0`, `SEC_PREPARE_FIREWALL_DATA ret = 0`. `dspreset` bleibt gesetzt.
+- **Aber:** Der Kern führt danach offenbar **keinen Code** aus: geladene Bereiche unverändert, kein neuer Inhalt im
+  73-MB-Bereich, SIPC-Speicher `0x8E000000` unberührt, kein neues rpmsg-Gerät.
+- **Startcode** (49 Wörter, ARM32, Cortex-R): Caches/MPU aus, 3 MPU-Regionen (`0x80000000`/2 GB, `0`/2 GB, `0`/4 KB),
+  MPU an (Caches bleiben aus!), `ldr pc` nach `0x8B001ACC` → dort Weiche nach `0x8B003DF8`. Kein Warten im Startcode.
+  Da die Caches aus sind, wäre jeder Schreibzugriff der Firmware sofort im RAM sichtbar → Verdacht: Der Kern startet
+  gar nicht bei unserem Startcode (Startadresse/Remap) ❓.
+
+**Vorsicht:** Nach `starten` hängt ein Lesezugriff auf iRAM `0x65000000–0x650033FF` den AP-Kern auf; der Watchdog
+startet das Handy neu (25.12., Handy 2; Selbstprüfung danach sauber). Diesen Bereich nicht lesen.
+Bei `/dev/mem`-Zugriffen nur 16-Byte-ausgerichtet lesen/schreiben (Gerätespeicher, sonst Busfehler).
+
 ## Offen / nächste Schritte
 
 1. ~~Dateiversatz der `modem`-Daten~~ ✅ 11.10.: ganze Datei ab 0 nach `0x8B000000` (s. o.).
@@ -269,3 +309,7 @@ Verdacht auf den `refnotify`-Zeitkanal. Also ein belastbarer Startpunkt, kein fe
 5. NV-Daten: enthalten u. a. Kalibrierung und Gerätekennungen; sie bleiben auf dem Handy und gehören nicht ins Repo.
 6. **Empfohlener Weg (s. o.):** GPL-Treiberstack portieren und Androids `modem_control` im chroot nutzen, statt
    trusty selbst nachzubauen. Die gesperrten Steuerbits (Stufe 4) löst dann `modem_control` über trusty.
+7. 25.12.: Laden und Freigabe über trusty funktionieren ohne `modem_control` (s. o.). Offen: Warum läuft der Kern
+   nach der Freigabe nicht los? Kandidaten: Startadresse/Remap des Kerns (wo liegt für ihn Adresse 0?), ein Schritt,
+   den Android vorher macht (z. B. über `/dev/modem`, Reihenfolge pmsys/Modem, `dspreset`) ❓.
+
