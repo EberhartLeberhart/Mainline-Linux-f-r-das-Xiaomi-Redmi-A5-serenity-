@@ -11,6 +11,14 @@
 #   redmi-modem.py zustand - NUR LESEN: vergleicht die geladenen Bereiche mit dem Original
 #                            (veraendert = dort hat Code gearbeitet) und sucht im Modem-Bereich
 #                            nach Bloecken mit fremdem Inhalt (weder Ladegut noch Speichertest-Muster).
+#   redmi-modem.py pubcp   - NUR LESEN: benannte Register des Modem-Subsystems (PUBCP, Cortex-R5)
+#                            aus AON-APB/PMU-APB mit Bitnamen (Quelle: sprd,qogirl6-mask.h, GPL/X11)
+#   redmi-modem.py beobachten - wie "starten", liest dabei aber in einem zweiten Faden staendig die
+#                            bekannten Steuer-/Statusregister mit und zeigt jede Aenderung mit Zeitstempel
+#   redmi-modem.py otto    - kombinierter Start mit Ottos remoteproc-Treiber (sprd_modem.ko):
+#                            Firmware-Dateien nach /lib/firmware/sprd (nur auf dem Handy, aus den eigenen
+#                            Partitionen) -> trusty UNLOCK_DDR -> modprobe sprd_modem (laedt, Stromdomaene an,
+#                            SIPC-Zuhoerer auf Mailbox 2) -> cpcmdline wie Android -> trusty VERIFY_ALL
 #   redmi-modem.py starten - wie Android: trusty UNLOCK_DDR (Ladeart Modem) -> laden ->
 #                            trusty VERIFY_ALL (prueft die Signaturen, gibt den Modem-Kern frei).
 #                            Vorher SIM-Karte entnehmen.
@@ -249,7 +257,31 @@ TABELLE = 0x1d0
 LADEART_MODEM = 0x2
 CMD_VERIFY_ALL, CMD_UNLOCK_DDR = 0, 2
 
+class wach_halten:
+    """Tiefschlaf der CPUs (cpuidle state1+) waehrend trusty-Aufrufen aus - sonst wacht trusty aus seinem
+    'sleep 50ms' nicht mehr auf (26.12., Handy 2: haengt in kbc_stop_cp; wie die wach_halten-Luecke von Handy 1)."""
+    def __enter__(self):
+        import glob
+        self.alt = {}
+        for f in glob.glob('/sys/devices/system/cpu/cpu*/cpuidle/state[1-9]/disable'):
+            try:
+                self.alt[f] = open(f).read().strip()
+                open(f, 'w').write('1')
+            except OSError:
+                pass
+        return self
+    def __exit__(self, *a):
+        for f, v in self.alt.items():
+            try:
+                open(f, 'w').write(v)
+            except OSError:
+                pass
+
 def trusty_senden(cmd, t):
+    with wach_halten():
+        return _trusty_senden(cmd, t)
+
+def _trusty_senden(cmd, t):
     import fcntl
     assert len(t) == TABELLE
     assert t[0x150:0x1c0] == bytes(0x70), 'pmsys-Eintrag muss leer bleiben'
@@ -295,7 +327,43 @@ def starten():
     print('\n== 3. trusty VERIFY_ALL (Signaturen pruefen, Modem freigeben)')
     ok = trusty_senden(CMD_VERIFY_ALL, tabelle_modem(True))
     print('\nErgebnis: %s' % ('trusty hat bestaetigt - jetzt dmesg beobachten' if ok else 'trusty hat NICHT bestaetigt'))
-    sys.exit(0 if ok else 2)
+    return ok
+
+BEOBACHTET = [('corereset/PCP_SOFT_RST', 0x64000174), ('PUBCP_CTRL', 0x64000178),
+              ('shutdown/PD_PUBCP_CFG', 0x64020330), ('deepsleep', 0x64020818), ('sysreset', 0x64020b98)]
+
+def beobachten():
+    import mmap, threading, time
+    fd = os.open('/dev/mem', os.O_RDONLY | os.O_SYNC)
+    seiten = {}
+    for _, a in BEOBACHTET:
+        b = a & ~0xfff
+        if b not in seiten:
+            seiten[b] = mmap.mmap(fd, 0x1000, mmap.MAP_SHARED, mmap.PROT_READ, offset=b)
+    def lies(a):
+        b = a & ~0xfff; o = (a - b) & ~0xf
+        return struct.unpack('<4I', seiten[b][o:o + 16])[((a - b) & 0xf) // 4]
+    stop = threading.Event(); log = []; zaehler = [0]
+    t0 = time.monotonic()
+    def faden():
+        alt = None
+        while not stop.is_set():
+            w = tuple(lies(a) for _, a in BEOBACHTET); zaehler[0] += 1
+            if w != alt:
+                log.append((time.monotonic() - t0, w)); alt = w
+    th = threading.Thread(target=faden, daemon=True); th.start()
+    ok = starten()
+    time.sleep(3)
+    stop.set(); th.join()
+    print('\n== Registerverlauf (%d Messungen, %d Aenderungen):' % (zaehler[0], len(log)))
+    print('   %9s  %s' % ('Zeit s', '  '.join('%-10s' % n.split('/')[0][:10] for n, _ in BEOBACHTET)))
+    for t, w in log[:200]:
+        wfi = 'WFI' if not (w[1] & 0x1000) else 'LAEUFT'
+        print('   %9.4f  %s  R5:%s' % (t, '  '.join('%#010x' % x for x in w), wfi))
+    for m in seiten.values():
+        m.close()
+    os.close(fd)
+    return ok
 
 def zustand():
     import mmap
@@ -349,6 +417,98 @@ def zustand():
                 x < a + 0x100000 and y > a for x, y in geladen) else '<-- NEU, nicht von uns'))
     os.close(fd)
 
+PUBCP_REGISTER = [
+    ('AON PCP_AON_EB', 0x64000170, [('SYST_RTC_EB', 0x800), ('TMR_EB', 0x400), ('TMR_RTC_EB', 0x200),
+        ('SYST_EB', 0x100), ('WDG_EB', 0x80), ('WDG_RTC_EB', 0x40), ('ARCH_RTC_EB', 0x20), ('EIC_EB', 0x10),
+        ('EIC_RTCDV5_EB', 0x8), ('EIC_RTC_EB', 0x4)]),
+    ('AON PCP_SOFT_RST', 0x64000174, [('CR5_CORE_SOFT_RST', 0x400), ('CR5_DBG_SOFT_RST', 0x200),
+        ('CR5_ETM_SOFT_RST', 0x100), ('CR5_MP_SOFT_RST', 0x80), ('CR5_CS_DBG_SOFT_RST', 0x40),
+        ('TMR_SOFT_RST', 0x20), ('SYST_SOFT_RST', 0x10), ('WDG_SOFT_RST', 0x8), ('EIC_SOFT_RST', 0x4)]),
+    ('AON PUBCP_CTRL', 0x64000178, [('AON_ACCESS_PUBCP', 0x2000), ('CR5_STANDBYWFI_N', 0x1000),
+        ('CR5_STANDBYWFE_N', 0x800), ('CR5_CLKSTOPPED0_N', 0x400), ('CR5_L2IDLE', 0x200),
+        ('CR5_VALIRQ0_N', 0x100), ('CR5_VALFIQ0_N', 0x80), ('CR5_STOP', 0x40), ('CR5_CSYSACK_ATB', 0x20),
+        ('CR5_CACTIVE_ATB', 0x10), ('CR5_CSSYNC_REQ', 0x8), ('CR5_CSYSREQ_ATB', 0x4), ('CR5_NODBGCLK', 0x2),
+        ('CR5_CFGEE', 0x1)]),
+    ('AON PUBCP_LPC_CTRL', 0x64000184, [('FRC_STOP_ACK', 0x100), ('FRC_STOP_REQ', 0x1)]),
+    ('PMU PD_PUBCP_CFG_0', 0x64020330, [('FORCE_SHUTDOWN', 0x2000000)]),
+]
+
+def pubcp():
+    import mmap
+    fd = os.open('/dev/mem', os.O_RDONLY | os.O_SYNC)
+    try:
+        for name, adr, bits in PUBCP_REGISTER:
+            basis = adr & ~0xfff
+            m = mmap.mmap(fd, 0x1000, mmap.MAP_SHARED, mmap.PROT_READ, offset=basis)
+            o = (adr - basis) & ~0xf
+            v = struct.unpack('<4I', bytes(m[o:o + 16]))[((adr - basis) & 0xf) // 4]
+            m.close()
+            gesetzt = [n for n, b in bits if v & b]
+            print('%-20s %#010x = %#010x  gesetzt: %s' % (name, adr, v, ' '.join(gesetzt) or '-'))
+    finally:
+        os.close(fd)
+
+FW = '/lib/firmware/sprd'
+
+def firmware_dateien():
+    # Ottos Treiber erwartet Dateien; Inhalt 1:1 aus den eigenen Partitionen (bleibt auf dem Handy)
+    args = bootargs(); slot = wert(args, 'sprdboot.slot_suffix') or '_a'
+    os.makedirs(FW, exist_ok=True)
+    def schreibe(name, daten):
+        with open(FW + '/' + name, 'wb') as f:
+            f.write(daten)
+        os.chmod(FW + '/' + name, 0o600)
+        print('   %-18s %#9x Bytes' % (name, len(daten)))
+    for name, part in (('l_modem.bin', 'l_modem'), ('l_ldsp.bin', 'l_ldsp'), ('l_gdsp.bin', 'l_gdsp')):
+        fz = fusszeile(PART + '/' + part + slot)
+        with open(PART + '/' + part + slot, 'rb') as f:
+            schreibe(name, f.read(fz['vbmeta'] + fz['vbmeta_len']))
+    for name, kopien in (('l_fixnv.bin', ['l_fixnv1' + slot, 'l_fixnv2' + slot]),
+                         ('l_runtimenv.bin', ['l_runtimenv1', 'l_runtimenv2'])):
+        for k in kopien:
+            dat, info = nv_gueltig(PART + '/' + k)
+            if dat is not None:
+                schreibe(name, dat); break
+        else:
+            return False
+    with open(PART + '/l_deltanv' + slot, 'rb') as f:
+        d = f.read()
+    schreibe('l_deltanv.bin', d[:len(d.rstrip(b'\0').rstrip(b'\xff').rstrip(b'\0'))])
+    return True
+
+def otto():
+    import subprocess, time, glob
+    if not os.path.exists(GERAET):
+        sys.exit('%s fehlt - trusty-Module laden' % GERAET)
+    print('== 1. Firmware-Dateien nach %s' % FW)
+    if not firmware_dateien():
+        sys.exit('keine gueltige NV-Kopie - abgebrochen')
+    print('\n== 2. trusty UNLOCK_DDR, Ladeart Modem')
+    if not trusty_senden(CMD_UNLOCK_DDR, tabelle_modem(False)):
+        sys.exit('UNLOCK_DDR nicht bestaetigt - abgebrochen')
+    print('\n== 3. modprobe sprd_modem (Ottos Treiber startet selbst: laden, Domaene, Reset)')
+    r = subprocess.run(['modprobe', 'sprd_modem'], capture_output=True, text=True)
+    print('   modprobe: %d %s' % (r.returncode, r.stderr.strip()))
+    rp = None
+    for _ in range(30):
+        for d in glob.glob('/sys/class/remoteproc/*'):
+            if open(d + '/name').read().strip().startswith('modem'):
+                rp = d
+        if rp and open(rp + '/state').read().strip() != 'offline':
+            break
+        time.sleep(0.5)
+    print('   remoteproc: %s  Zustand: %s' % (rp, open(rp + '/state').read().strip() if rp else '-'))
+    print('\n== 4. cpcmdline wie Android (Otto setzt nur Nullen)')
+    e, _, _ = mecp(PART + '/l_modem' + (wert(bootargs(), 'sprdboot.slot_suffix') or '_a'))
+    cl = cpcmdline(bootargs()).encode()
+    schreiben(e['cpcmdline'][0], cl + bytes(e['cpcmdline'][1] - len(cl)), 'cpcmdline')
+    print('\n== 5. trusty VERIFY_ALL (pruefen, Sperren loesen)')
+    ok = trusty_senden(CMD_VERIFY_ALL, tabelle_modem(True))
+    print('\n== 6. 20 s warten, dann Register:')
+    time.sleep(20)
+    pubcp()
+    return ok
+
 if __name__ == '__main__':
     if sys.argv[1:] == ['plan']:
         plan()
@@ -356,7 +516,13 @@ if __name__ == '__main__':
         sys.exit(0 if laden() else 1)
     elif sys.argv[1:] == ['zustand']:
         zustand()
+    elif sys.argv[1:] == ['pubcp']:
+        pubcp()
+    elif sys.argv[1:] == ['otto']:
+        sys.exit(0 if otto() else 2)
     elif sys.argv[1:] == ['starten']:
-        starten()
+        sys.exit(0 if starten() else 2)
+    elif sys.argv[1:] == ['beobachten']:
+        sys.exit(0 if beobachten() else 2)
     else:
-        sys.exit('redmi-modem.py plan | laden | zustand | starten')
+        sys.exit('redmi-modem.py plan | laden | zustand | pubcp | starten | beobachten | otto')
