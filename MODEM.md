@@ -288,6 +288,62 @@ Werkzeug `werkzeuge/handy/redmi-modem.py` (eigene Umsetzung, auf Handy 2 / Varia
 startet das Handy neu (25.12., Handy 2; Selbstprüfung danach sauber). Diesen Bereich nicht lesen.
 Bei `/dev/mem`-Zugriffen nur 16-Byte-ausgerichtet lesen/schreiben (Gerätespeicher, sonst Busfehler).
 
+## 26.12.: Das Modem spricht 🎉
+
+Mit **Ottos remoteproc-Treiber** (`drivers/remoteproc/sprd_modem.c`, `sprd,ums9230-modem`) **plus trusty** läuft die
+Original-Firmware und antwortet über SIPC. Getestet auf Handy 2 (Variante 6), **ohne SIM, Funkteil aus (`CFUN: 0`)**.
+
+**Warum es am 25.12. stumm blieb:** Der Modem-Knoten `/soc/modem@65003400` war `disabled` – damit gab es auf Linux-Seite
+keinen SIPC-Partner auf Mailbox-Kanal 2, und der Cortex-R5 wartete im WFI (Takte der PUBCP-Peripherie aus,
+`PCP_AON_EB = 0`). Mit aktivem Treiber: `PCP_AON_EB = 0xfdc`, SIPC-Kanäle entstehen, „Modem Alive“.
+
+**Ottos Treiber** lädt den MECP-Kopf (Startcode nach `0x65003400`, Bereiche modem/deltanv/fixnv/runnv/gdsp/ldsp aus
+Dateien in `/lib/firmware/sprd/`, cpcmdline nur Nullen), schaltet die Stromdomäne `pubcp` ein (löscht dabei auch
+`AUTO_SHUTDOWN_EN`), löst `PUBCP_SOFT_RST` und corereset und startet den SIPC-Teil. Die gesperrten Steuerbits löst bei uns
+trusty (`VERIFY_ALL` → `SEC_KBC_START_CP`).
+
+**Einrichten (einmalig):**
+
+1. Modul bauen (ist in unserer Config aus):
+   `make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- M=drivers/remoteproc CONFIG_SPRD_MODEM_REMOTEPROC=m modules`,
+   vermagic prüfen, `sprd_modem.ko` nach `/lib/modules/<version>/extra/`, `depmod -a`.
+2. Automatisches Laden sperren (remoteproc startet sonst sofort, vor trusty):
+   `echo "blacklist sprd_modem" > /etc/modprobe.d/redmi-modem.conf`
+3. Gerätebaum: Modem-Knoten einschalten, in der laufenden vendor_boot (Selbstprüfung bleibt erhalten):
+   `werkzeuge/pc/vendorboot_dt_aendern.sh vb_alt.img vb_modem.img /soc/modem@65003400 status okay`
+
+**Starten:** `python3 werkzeuge/handy/redmi-modem.py otto`
+
+1. Firmware-Dateien nach `/lib/firmware/sprd/` – **1:1 aus den eigenen Partitionen, bleiben auf dem Handy**
+   (Abbilder bis Ende vbmeta, fixnv/runtimenv nur Daten mit gültiger Prüfsumme, deltanv bis zum letzten belegten Byte)
+2. trusty `UNLOCK_DDR` (Ladeart Modem)
+3. `modprobe sprd_modem` → remoteproc `running`, 28 rpmsg-Kanäle
+4. cpcmdline wie Android (Bootloader-Block aus `/chosen/bootargs`)
+5. trusty `VERIFY_ALL` → `l_modem_avb_slot_verify result is OK`, `SEC_KBC_START_CP() ret = 0`
+
+**Wichtig – `wach_halten`:** trusty bleibt bei `sleep 50ms` hängen, wenn die CPUs in den Tiefschlaf gehen (26.12.,
+Handy 2, ohne Sensorhub-Dienst). `redmi-modem.py` schaltet deshalb bei jedem trusty-Aufruf cpuidle `state1+` kurz ab.
+
+**Kanäle (rpmsg):** `lte_at0…5` (AT), `lte_nv`, `lte_time`, `lte_diag0`, `seth_lte0…13` (Daten), `imsbr_data/ctrl`.
+AT-Kanal als Datei: `echo rpmsg_chrdev > …/remoteproc3:sipc.6.sbuf.lte_at0.0.0/driver_override` und an
+`/sys/bus/rpmsg/drivers/rpmsg_chrdev/bind` binden → `/dev/rpmsg0`.
+
+**Erste Antworten (nur Abfragen):**
+
+```
+(beim Öffnen)  Modem Alive
+ATI        ->  +CME ERROR: 4          (Befehl nicht unterstützt)
+AT         ->  OK
+AT+CGMR    ->  Platform Version: MOCORTM_22B_W24.52.2_P16.3_Debug
+               Project Version:  qogirl6_pubcp_MHM
+               BASE Version:     4G_MODEM_22B_W24.52.2_P16.3
+               HW Version:       qogirl6_modem
+AT+CFUN?   ->  +CFUN: 0               (Funkteil aus)
+```
+
+**Regeln bleiben:** Firmware, NV und Kalibrierung unverändert; Funkteil bleibt aus (`CFUN` nicht ändern), bis das ein
+eigener, bewusster Schritt ist; keine NV-Rückschreibung (`lte_nv` wird nicht bedient).
+
 ## Offen / nächste Schritte
 
 1. ~~Dateiversatz der `modem`-Daten~~ ✅ 11.10.: ganze Datei ab 0 nach `0x8B000000` (s. o.).
@@ -312,4 +368,7 @@ Bei `/dev/mem`-Zugriffen nur 16-Byte-ausgerichtet lesen/schreiben (Gerätespeich
 7. 25.12.: Laden und Freigabe über trusty funktionieren ohne `modem_control` (s. o.). Offen: Warum läuft der Kern
    nach der Freigabe nicht los? Kandidaten: Startadresse/Remap des Kerns (wo liegt für ihn Adresse 0?), ein Schritt,
    den Android vorher macht (z. B. über `/dev/modem`, Reihenfolge pmsys/Modem, `dspreset`) ❓.
+8. 26.12.: ✅ Modem läuft und antwortet (s. o.). Offen: Gerätebaum-Patch statt `fdtput`, Modul fest in die Config,
+   Start als Dienst, `lte_nv`/`lte_time` bedienen (ohne Rückschreiben), `seth_lte` als Netzwerkschnittstelle,
+   Verhalten beim Herunterfahren, Test auf Handy 1.
 
