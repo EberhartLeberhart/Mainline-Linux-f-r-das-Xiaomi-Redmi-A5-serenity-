@@ -1,0 +1,15 @@
+[Unit]
+Description=Redmi A5: LTE-Modem ueber Ottos Treiber und trusty starten, Funkteil bleibt aus (Schalter in /etc/redmi/modem.conf)
+After=local-fs.target systemd-udevd.service systemd-modules-load.service redmi-sensorhub.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecCondition=/usr/local/sbin/redmi-modem.sh pruefen
+ExecStart=/usr/local/sbin/redmi-modem.sh starten
+ExecStop=/usr/local/sbin/redmi-modem.sh stoppen
+TimeoutStartSec=180
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

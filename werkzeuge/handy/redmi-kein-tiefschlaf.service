@@ -1,0 +1,17 @@
+[Unit]
+Description=Redmi A5: CPU-Tiefschlaf (cpu-pd) aus, bevor trusty geladen wird - sonst bleibt trusty in "sleep 50ms" haengen
+DefaultDependencies=no
+After=sysinit.target
+Before=redmi-sensorhub.service redmi-modem.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# 27.12.2026: Wird ein Kern stromlos (cpuidle state1 = cpu-pd-lit / cpu-pd-big), ohne dass trusty gefragt wird
+# (Unisocs Android-Kernel fragt vorher), geht trustys Zeitgeber auf diesem Kern verloren. Landet trusty spaeter
+# dort und schlaeft ("sleep 50ms"), wacht er nie wieder auf. Mit cpu-pd aus: 180 von 180 trusty-Aufrufen ok.
+# Leichter Schlaf (WFI, state0) bleibt erlaubt.
+ExecStart=/bin/sh -c 'for f in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]/disable; do echo 1 > $f; done'
+
+[Install]
+WantedBy=sysinit.target

@@ -349,6 +349,60 @@ AT+CFUN?   ->  +CFUN: 0               (Funkteil aus)
 **Regeln bleiben:** Firmware, NV und Kalibrierung unverändert; Funkteil bleibt aus (`CFUN` nicht ändern), bis das ein
 eigener, bewusster Schritt ist; keine NV-Rückschreibung (`lte_nv` wird nicht bedient).
 
+## 27.12.: Start als Dienst, und warum trusty manchmal hing
+
+**Dienst** (Handy 2 getestet, dreimal Neustart): `redmi-modem.service` startet nach dem Sensorhub
+`redmi-modem.sh starten` → `redmi-modem.py otto` → AT-Kanäle als **`/dev/modem-at0…5`** (feste Namen).
+Etwa 30 s nach dem Dienststart fertig. Beim Herunterfahren hält `stoppen` das Modem über trusty an und stoppt
+das remoteproc. Schalter `/etc/redmi/modem.conf` (`redmi-modem.sh an|aus|status`), Schutzmarke wie beim
+Sensorhub (ein hängengebliebener Start sperrt den nächsten, bis `redmi-modem.sh an`).
+
+`redmi-modem.py at BEFEHL…` lässt **nur Abfragen** durch (`AT`, `AT+CGMR`, alles mit `?`); `AT+CFUN=1` usw.
+wird verweigert, 15-stellige Nummern (IMEI) werden maskiert.
+
+**Einrichten:**
+```
+install -m 644 werkzeuge/handy/redmi-modem.py /usr/local/lib/redmi/
+install -m 755 werkzeuge/handy/redmi-modem.sh werkzeuge/handy/redmi-sensorhub.sh /usr/local/sbin/
+install -m 644 werkzeuge/handy/redmi-modem.service werkzeuge/handy/redmi-kein-tiefschlaf.service /etc/systemd/system/
+install -m 644 werkzeuge/handy/redmi-modem-modprobe.conf /etc/modprobe.d/redmi-modem.conf
+install -m 644 werkzeuge/handy/modem.conf /etc/redmi/          # Schalter, Voreinstellung aus
+systemctl daemon-reload; systemctl enable redmi-kein-tiefschlaf redmi-modem; redmi-modem.sh an
+```
+
+**trusty hing zufällig in „sleep 50ms“** (etwa jeder 10.–20. Aufruf, Start oder Herunterfahren blieb stehen).
+Gefunden über das Protokoll eines Hängers:
+
+```
+c0 kbc_start_cp() ... sleep 50ms start
+c3 sleep end                         <- trustys Zeitgeber kam auf CPU 3 an, trusty laeuft dort weiter
+c3 ... sleep 50ms start              <- und schlaeft dort wieder ein - fuer immer
+```
+
+**Ursache: der CPU-Tiefschlaf `cpu-pd`** (cpuidle state1; der Kern wird stromlos). Unisocs Android-Kernel fragt
+trusty vor jedem Tiefschlaf (`SMC_FC_CPU_CAN_DOWN`), unser Kernel nicht – auf einem stromlos gewordenen Kern ist
+trustys Zeitgeber verloren. Die Kerne schlafen ständig tief (hunderte Male in der ersten Minute).
+
+| Versuch | Ergebnis |
+|---|---|
+| ohne alles | Dauertest (`redmi-modem.py trustytest`) hängt spätestens beim 11. Lauf |
+| auf allen Kernen „anklopfen“ (NOP) | hilft nicht |
+| `taskset -c 0` | 90 von 90, aber ein Start beim Hochfahren hing trotzdem (auf c3) |
+| Unisocs `SMC_RESCHEDULE` (trusty nur über CPU 0/1) | schlechter, hängt beim 2. Lauf – verworfen |
+| **`cpu-pd` aus, bevor trusty geladen wird** | **180 von 180 ohne `taskset`**, drei Neustarts ok, Anhalten beim Herunterfahren ok |
+
+Das deckt sich mit dem Befund vom November (SENSORHUB.md, „trusty-pm“), nur reicht `wach_halten` (Tiefschlaf
+nur während einer Anfrage gesperrt) nicht: Der Schaden entsteht auch zwischen den Anfragen.
+
+**Abhilfe:** `redmi-kein-tiefschlaf.service` schaltet `cpu-pd` beim Start ab (leichter Schlaf WFI bleibt).
+Kostet Strom im Leerlauf. `taskset -c 0` bleibt in den Skripten als zusätzliche Sicherung.
+**Offen:** Unisocs `trusty-pm.c` (Realme-Kernel, GPL) lesen und die Abfrage an trusty an derselben Stelle wie
+Unisoc nachbauen (unser `cpu_pm`-Versuch vom November fragte zu früh) – dann darf wieder tief geschlafen werden;
+Dienst früher starten (jetzt erst nach `sysinit`, trusty kommt trotzdem erst danach).
+
+Dank: Das Vorgehen deckt sich mit dem unabhängigen Bring-up auf dem TECNO Spark Go 1 (KL4, ebenfalls UMS9230,
+`KSN2redawew/mainline-KL4`) – dort mit den WWAN-Modulen (`/dev/wwan0at0`, `wwan0…13`), dem nächsten Schritt hier.
+
 ## Offen / nächste Schritte
 
 1. ~~Dateiversatz der `modem`-Daten~~ ✅ 11.10.: ganze Datei ab 0 nach `0x8B000000` (s. o.).
@@ -374,6 +428,7 @@ eigener, bewusster Schritt ist; keine NV-Rückschreibung (`lte_nv` wird nicht be
    nach der Freigabe nicht los? Kandidaten: Startadresse/Remap des Kerns (wo liegt für ihn Adresse 0?), ein Schritt,
    den Android vorher macht (z. B. über `/dev/modem`, Reihenfolge pmsys/Modem, `dspreset`) ❓.
 8. 26.12.: ✅ Modem läuft und antwortet (s. o.). 27.12.: ✅ Gerätebaum-Patch 0073 und Modul in der Config.
-   Offen: Start als Dienst, `lte_nv`/`lte_time` bedienen (ohne Rückschreiben), `seth_lte` als Netzwerkschnittstelle,
+   27.12.: ✅ Start als Dienst, trusty-Hänger behoben (cpu-pd aus).
+   Offen: WWAN-Module (wie KL4), `lte_nv`/`lte_time` bedienen (ohne Rückschreiben), `seth_lte` als Netzwerkschnittstelle,
    Verhalten beim Herunterfahren, Test auf Handy 1.
 

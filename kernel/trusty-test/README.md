@@ -111,3 +111,12 @@ oder beim Schließen wieder auf.
 
 Ergebnis 27.11. auf Handy 2: `kbc_verify_all_avb2() ret = 0`, `SEC_KBC_START_CP`: Startbit `0x8c` 1 → 0,
 Antwort `0x1`. Der M4 meldet sich danach aber noch nicht beim Sensorhub-Treiber (siehe SENSORHUB.md).
+
+## 27.12.: `wach_halten` reicht nicht – CPU-Tiefschlaf ganz aus
+
+Beim Modem-Start hing `kernelbootcp` trotz `wach_halten` etwa jeden 10.–20. Aufruf in „sleep 50ms“: trustys
+Zeitgeber kommt auf einem anderen Kern an, trusty läuft dort weiter und schläft dort wieder ein – war dieser
+Kern vorher stromlos (`cpu-pd`), wacht trusty nie wieder auf. Mit `cpu-pd` aus, bevor trusty geladen wird:
+180 von 180 Aufrufen ok. Dienst `werkzeuge/handy/redmi-kein-tiefschlaf.service`, Einzelheiten in MODEM.md.
+Unisocs `SMC_RESCHEDULE` (im Treiber nur für `CONFIG_64BIT_ONLY_CPU`) einzuschalten, machte es schlimmer.
+
