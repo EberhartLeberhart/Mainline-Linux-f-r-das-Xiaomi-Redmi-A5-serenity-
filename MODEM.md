@@ -302,15 +302,20 @@ Dateien in `/lib/firmware/sprd/`, cpcmdline nur Nullen), schaltet die Stromdomä
 `AUTO_SHUTDOWN_EN`), löst `PUBCP_SOFT_RST` und corereset und startet den SIPC-Teil. Die gesperrten Steuerbits löst bei uns
 trusty (`VERIFY_ALL` → `SEC_KBC_START_CP`).
 
-**Einrichten (einmalig):**
+**Einrichten (einmalig, Stand 27.12.):**
 
-1. Modul bauen (ist in unserer Config aus):
+1. Kernel: Patch **0073** (`arm64: dts: sprd: serenity: enable the modem`, `&modem { status = "okay"; }`) und
+   `CONFIG_SPRD_MODEM_REMOTEPROC=m` (in `kernel/redmi_a5_defconfig`). Wer nur das Modul nachbauen will:
    `make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- M=drivers/remoteproc CONFIG_SPRD_MODEM_REMOTEPROC=m modules`,
    vermagic prüfen, `sprd_modem.ko` nach `/lib/modules/<version>/extra/`, `depmod -a`.
-2. Automatisches Laden sperren (remoteproc startet sonst sofort, vor trusty):
+2. vendor_boot wie gewohnt: Hülle aus dem **neuen** Gerätebaum (`vendorboot_basis.sh <dtb> vendor_boot_basis.img` –
+   die alte Hülle passt nicht mehr, das Rezept bricht dann ab), dann `vendorboot_rezept.sh`, dann
+   `vendorboot_mit_ramdisk.sh` (Selbstprüfung). Handy 2 (Variante 6): `PANEL=c3z36 WCN=1 TRUSTY=1`.
+   Gegenprobe 27.12.: Gerätebaum inhaltlich identisch mit dem per `fdtput` getesteten (0 Zeilen Unterschied),
+   geflasht, Modem antwortet (`Modem Alive`, `OK`, `+CFUN: 0`).
+   Ohne Neubau geht auch: `werkzeuge/pc/vendorboot_dt_aendern.sh vb_alt.img vb_modem.img /soc/modem@65003400 status okay`.
+3. Automatisches Laden sperren (remoteproc startet sonst sofort, vor trusty):
    `echo "blacklist sprd_modem" > /etc/modprobe.d/redmi-modem.conf`
-3. Gerätebaum: Modem-Knoten einschalten, in der laufenden vendor_boot (Selbstprüfung bleibt erhalten):
-   `werkzeuge/pc/vendorboot_dt_aendern.sh vb_alt.img vb_modem.img /soc/modem@65003400 status okay`
 
 **Starten:** `python3 werkzeuge/handy/redmi-modem.py otto`
 
@@ -368,7 +373,7 @@ eigener, bewusster Schritt ist; keine NV-Rückschreibung (`lte_nv` wird nicht be
 7. 25.12.: Laden und Freigabe über trusty funktionieren ohne `modem_control` (s. o.). Offen: Warum läuft der Kern
    nach der Freigabe nicht los? Kandidaten: Startadresse/Remap des Kerns (wo liegt für ihn Adresse 0?), ein Schritt,
    den Android vorher macht (z. B. über `/dev/modem`, Reihenfolge pmsys/Modem, `dspreset`) ❓.
-8. 26.12.: ✅ Modem läuft und antwortet (s. o.). Offen: Gerätebaum-Patch statt `fdtput`, Modul fest in die Config,
-   Start als Dienst, `lte_nv`/`lte_time` bedienen (ohne Rückschreiben), `seth_lte` als Netzwerkschnittstelle,
+8. 26.12.: ✅ Modem läuft und antwortet (s. o.). 27.12.: ✅ Gerätebaum-Patch 0073 und Modul in der Config.
+   Offen: Start als Dienst, `lte_nv`/`lte_time` bedienen (ohne Rückschreiben), `seth_lte` als Netzwerkschnittstelle,
    Verhalten beim Herunterfahren, Test auf Handy 1.
 
