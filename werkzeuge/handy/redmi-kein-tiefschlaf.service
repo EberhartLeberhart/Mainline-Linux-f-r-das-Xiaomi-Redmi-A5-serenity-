@@ -5,6 +5,8 @@ After=sysinit.target
 Before=redmi-sensorhub.service redmi-modem.service
 
 [Service]
+# NOTLOESUNG, nicht mehr aktivieren: seit 27.12. abends erledigt das trusty-pm.ko (fragt trusty vor jedem
+# Tiefschlaf, wie Unisoc). Nur fuer den Fall, dass trusty-pm auf einem Geraet nicht wirkt.
 Type=oneshot
 RemainAfterExit=yes
 # 27.12.2026: Wird ein Kern stromlos (cpuidle state1 = cpu-pd-lit / cpu-pd-big), ohne dass trusty gefragt wird
