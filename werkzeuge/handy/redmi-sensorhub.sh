@@ -88,14 +88,16 @@ starten)
         warte 10 test -e /dev/trusty-ipc-dev0 || fehler "/dev/trusty-ipc-dev0 kam nicht"
         warte 20 test -e /dev/disk/by-partlabel/pm_sys_a || fehler "Partition pm_sys_a fehlt"
 
-        timeout 30 python3 $KBC ddr >/dev/null || fehler "UNLOCK_DDR"
+        # 27.12.: trusty-Aufrufe fest auf CPU 0 - sonst bleibt trusty gelegentlich in "sleep 50ms" haengen
+        # (beim Modem gemessen: ohne etwa jeder 10.-20. Aufruf, mit taskset 90 von 90 ok; MODEM.md)
+        timeout 30 taskset -c 0 python3 $KBC ddr >/dev/null || fehler "UNLOCK_DDR"
         log "UNLOCK_DDR ok"
 
         modprobe sprd_pmsys || fehler "modprobe sprd_pmsys"
         warte 15 pmsys_laeuft || fehler "sprd_pmsys hat nicht geladen"
         log "Startcode und pm_sys geladen"
 
-        timeout 30 python3 $KBC pruefen >/dev/null || fehler "VERIFY_ALL"
+        timeout 30 taskset -c 0 python3 $KBC pruefen >/dev/null || fehler "VERIFY_ALL"
         warte 5 python3 $KBC laeuft || fehler "M4 bleibt im Reset"
         log "VERIFY_ALL ok, M4 laeuft"
         # Die Firmware braucht nach dem Start etwas Zeit fuer ihre Kanaele. Ohne Pause lief das erste

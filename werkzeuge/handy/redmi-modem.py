@@ -19,6 +19,11 @@
 #                            Firmware-Dateien nach /lib/firmware/sprd (nur auf dem Handy, aus den eigenen
 #                            Partitionen) -> trusty UNLOCK_DDR -> modprobe sprd_modem (laedt, Stromdomaene an,
 #                            SIPC-Zuhoerer auf Mailbox 2) -> cpcmdline wie Android -> trusty VERIFY_ALL
+#   redmi-modem.py at BEFEHL...  - AT-Abfragen ueber /dev/modem-at0 (nur Abfragen: "AT", "AT+CGMR", alles mit "?";
+#                            Befehle, die etwas einstellen, werden verweigert; 15-stellige Nummern werden maskiert)
+#   redmi-modem.py anhalten - Modem ueber trusty anhalten (UNLOCK_DDR haelt den Kern im Reset), z. B. beim Herunterfahren
+#   redmi-modem.py trustytest N - N-mal UNLOCK_DDR (Ladeart Modem) hintereinander, mit Zeit und Anklopf-Zaehler
+#                            (Dauertest fuer das Haengen in "sleep 50ms"; haelt dabei das Modem an)
 #   redmi-modem.py starten - wie Android: trusty UNLOCK_DDR (Ladeart Modem) -> laden ->
 #                            trusty VERIFY_ALL (prueft die Signaturen, gibt den Modem-Kern frei).
 #                            Vorher SIM-Karte entnehmen.
@@ -277,8 +282,35 @@ class wach_halten:
             except OSError:
                 pass
 
+ANKLOPFEN = '/sys/devices/platform/trusty/anklopfen'
+KLOPF_STATISTIK = [0]
+
+class anklopfer:
+    """27.12.: trusty bleibt manchmal in 'sleep 50ms' haengen (zufaellig, verschiedene CPUs, trotz wach_halten).
+    Vermutung: Sein Weck-Interrupt (SGI 13) kommt nur auf CPU 0 an (/proc/interrupts), auf anderen Kernen geht er
+    verloren. Abhilfe (Idee von DS): solange die Anfrage offen ist, alle 0,25 s auf JEDEM Kern einen NOP an trusty
+    schicken (anklopfen -1) - dann laeuft trusty weiter, egal auf welchem Kern er schlaeft."""
+    def __enter__(self):
+        import threading
+        self.stop = threading.Event()
+        self.th = threading.Thread(target=self._klopfen, daemon=True)
+        self.th.start()
+        return self
+    def _klopfen(self):
+        if self.stop.wait(1.0):
+            return
+        while not self.stop.wait(0.5):
+            try:
+                with open(ANKLOPFEN, 'w') as f:
+                    f.write('-1')
+                KLOPF_STATISTIK[0] += 1
+            except OSError:
+                return
+    def __exit__(self, *a):
+        self.stop.set(); self.th.join()
+
 def trusty_senden(cmd, t):
-    with wach_halten():
+    with wach_halten(), anklopfer():
         return _trusty_senden(cmd, t)
 
 def _trusty_senden(cmd, t):
@@ -509,6 +541,62 @@ def otto():
     pubcp()
     return ok
 
+AT_ERLAUBT = ('AT', 'AT+CGMR', 'ATI', 'AT+CMEE?', 'AT+CPIN?')
+
+def at(befehle, geraet='/dev/modem-at0'):
+    import select, re
+    if not os.path.exists(geraet):
+        sys.exit('%s fehlt - Modem nicht gestartet? (redmi-modem.sh status)' % geraet)
+    for b in befehle:
+        b = b.strip()
+        if not (b.upper() in AT_ERLAUBT or b.endswith('?')):
+            print('%-12s -> VERWEIGERT (nur Abfragen; Funkteil und Einstellungen bleiben unberuehrt)' % b)
+            continue
+        fd = os.open(geraet, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            os.write(fd, b.encode() + b'\r'); a = b''
+            for _ in range(10):
+                r, _, _ = select.select([fd], [], [], 0.5)
+                if r:
+                    try:
+                        a += os.read(fd, 4096)
+                    except BlockingIOError:
+                        pass
+                if a.rstrip().endswith((b'OK', b'ERROR')) or b'ERROR:' in a:
+                    break
+        finally:
+            os.close(fd)
+        t = a.decode('ascii', 'replace')
+        t = re.sub(r'\b(\d{2})\d{9}(\d{4})\b', r'\1*********\2', t)          # IMEI o. ae. maskieren
+        t = ' | '.join(z.strip() for z in t.replace('\r', '\n').split('\n') if z.strip())
+        print('%-12s -> %s' % (b, t))
+
+def anhalten():
+    ok = trusty_senden(CMD_UNLOCK_DDR, tabelle_modem(False))
+    print('Modem %s' % ('angehalten (trusty STOP_CP)' if ok else 'NICHT angehalten'))
+    return ok
+
+def trustytest(n):
+    import time
+    gut = 0
+    for i in range(n):
+        KLOPF_STATISTIK[0] = 0; t0 = time.monotonic()
+        with wach_halten(), anklopfer():
+            fd = os.open(GERAET, os.O_RDWR)
+            try:
+                import fcntl
+                fcntl.ioctl(fd, TIPC_IOC_CONNECT, DIENST)
+                os.write(fd, struct.pack('<I', CMD_UNLOCK_DDR) + bytes(tabelle_modem(False)))
+                a = os.read(fd, 256)
+            finally:
+                os.close(fd)
+        r = struct.unpack_from('<I', a, 0)[0]
+        ok = r == CMD_UNLOCK_DDR | 1; gut += ok
+        print('   Lauf %2d: Antwort %#x %s  %.2f s  angeklopft %dx' % (i + 1, r, 'ok' if ok else 'FALSCH',
+              time.monotonic() - t0, KLOPF_STATISTIK[0]), flush=True)
+    print('Ergebnis: %d von %d ok' % (gut, n))
+    return gut == n
+
 if __name__ == '__main__':
     if sys.argv[1:] == ['plan']:
         plan()
@@ -518,6 +606,12 @@ if __name__ == '__main__':
         zustand()
     elif sys.argv[1:] == ['pubcp']:
         pubcp()
+    elif sys.argv[1:2] == ['at'] and len(sys.argv) > 2:
+        at(sys.argv[2:])
+    elif sys.argv[1:2] == ['trustytest'] and len(sys.argv) == 3:
+        sys.exit(0 if trustytest(int(sys.argv[2])) else 2)
+    elif sys.argv[1:] == ['anhalten']:
+        sys.exit(0 if anhalten() else 2)
     elif sys.argv[1:] == ['otto']:
         sys.exit(0 if otto() else 2)
     elif sys.argv[1:] == ['starten']:
@@ -525,4 +619,4 @@ if __name__ == '__main__':
     elif sys.argv[1:] == ['beobachten']:
         sys.exit(0 if beobachten() else 2)
     else:
-        sys.exit('redmi-modem.py plan | laden | zustand | pubcp | starten | beobachten | otto')
+        sys.exit('redmi-modem.py plan | laden | zustand | pubcp | starten | beobachten | otto | at BEFEHL... | anhalten')
