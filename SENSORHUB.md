@@ -187,6 +187,10 @@ ohne Auftrag. `alle=1` heißt damit in Wahrheit „Tiefschlaf immer aus“ – w
 kostet genauso Strom. **Offen:** stromsparende Lösung, z. B. Tiefschlaf per PM-QoS nur sperren, solange
 eine Anfrage an trusty unbeantwortet ist.
 
+**Berichtigung 27.12.:** Die Antwort war falsch herum gelesen. Laut Unisocs `trusty-pm.c` heißt **0 „resident“**
+und alles andere „darf schlafen“. Die Vetos oben trafen also genau die falschen Fälle. Mit richtiger Lesart
+wirkt `trusty-pm` (kernel/trusty-test/README.md, „27.12. abends“).
+
 ### Offen: Absturz im I2C (26.11.)
 
 Zweimal mit geladenem `trusty-pm alle=1`: `synchronous external abort` in `sprd_i2c_isr` (I2C
@@ -200,7 +204,8 @@ Läufe nötig. Der CPU-Fix (Patch 0059, `couple_clusters = Y`) ist auf dem Testk
 `trusty-ipc` setzt eine PM-QoS-Anforderung (CPU-Latenz 0), solange auf einem Kanal eine Anfrage an trusty
 unbeantwortet ist, und hebt sie bei der Antwort wieder auf. Ergebnis: `UNLOCK_DDR` beantwortet ohne
 `trusty-pm` und ohne Handbehelf, `wach_mal 2` (Verbinden + Nachricht), `wach_offen 0` danach, im Leerlauf
-285 Tiefschlaf-Phasen in 5 s. `trusty-pm` ist damit überholt.
+285 Tiefschlaf-Phasen in 5 s. ~~`trusty-pm` ist damit überholt.~~ 27.12.: `wach_halten` reichte beim Modem
+nicht; die Lösung ist das berichtigte `trusty-pm` (s. o.).
 
 ## Etappe 5: Sensorhub starten (27.11.)
 

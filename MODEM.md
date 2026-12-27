@@ -364,11 +364,15 @@ wird verweigert, 15-stellige Nummern (IMEI) werden maskiert.
 ```
 install -m 644 werkzeuge/handy/redmi-modem.py /usr/local/lib/redmi/
 install -m 755 werkzeuge/handy/redmi-modem.sh werkzeuge/handy/redmi-sensorhub.sh /usr/local/sbin/
-install -m 644 werkzeuge/handy/redmi-modem.service werkzeuge/handy/redmi-kein-tiefschlaf.service /etc/systemd/system/
+install -m 644 werkzeuge/handy/redmi-modem.service /etc/systemd/system/
 install -m 644 werkzeuge/handy/redmi-modem-modprobe.conf /etc/modprobe.d/redmi-modem.conf
+install -m 644 werkzeuge/handy/redmi-trusty-pm-modprobe.conf /etc/modprobe.d/redmi-trusty-pm.conf
+install -m 644 kernel/trusty-test/trusty-pm.ko /lib/modules/$(uname -r)/extra/; depmod -a
 install -m 644 werkzeuge/handy/modem.conf /etc/redmi/          # Schalter, Voreinstellung aus
-systemctl daemon-reload; systemctl enable redmi-kein-tiefschlaf redmi-modem; redmi-modem.sh an
+systemctl daemon-reload; systemctl enable redmi-modem; redmi-modem.sh an
 ```
+(Bis 27.12. mittags stand hier `redmi-kein-tiefschlaf.service`. Der ist durch `trusty-pm` ersetzt, siehe unten;
+wer ihn schon aktiviert hat: `systemctl disable redmi-kein-tiefschlaf`.)
 
 **trusty hing zufällig in „sleep 50ms“** (etwa jeder 10.–20. Aufruf, Start oder Herunterfahren blieb stehen).
 Gefunden über das Protokoll eines Hängers:
@@ -389,16 +393,29 @@ trustys Zeitgeber verloren. Die Kerne schlafen ständig tief (hunderte Male in d
 | auf allen Kernen „anklopfen“ (NOP) | hilft nicht |
 | `taskset -c 0` | 90 von 90, aber ein Start beim Hochfahren hing trotzdem (auf c3) |
 | Unisocs `SMC_RESCHEDULE` (trusty nur über CPU 0/1) | schlechter, hängt beim 2. Lauf – verworfen |
-| **`cpu-pd` aus, bevor trusty geladen wird** | **180 von 180 ohne `taskset`**, drei Neustarts ok, Anhalten beim Herunterfahren ok |
+| `cpu-pd` aus, bevor trusty geladen wird | 180 von 180 ohne `taskset`, drei Neustarts ok, Anhalten beim Herunterfahren ok |
+| **`trusty-pm.ko` (wie Unisoc), Tiefschlaf an** | **60 von 60 ohne jede andere Abhilfe**, drei Neustarts ok |
 
 Das deckt sich mit dem Befund vom November (SENSORHUB.md, „trusty-pm“), nur reicht `wach_halten` (Tiefschlaf
 nur während einer Anfrage gesperrt) nicht: Der Schaden entsteht auch zwischen den Anfragen.
 
-**Abhilfe:** `redmi-kein-tiefschlaf.service` schaltet `cpu-pd` beim Start ab (leichter Schlaf WFI bleibt).
-Kostet Strom im Leerlauf. `taskset -c 0` bleibt in den Skripten als zusätzliche Sicherung.
-**Offen:** Unisocs `trusty-pm.c` (Realme-Kernel, GPL) lesen und die Abfrage an trusty an derselben Stelle wie
-Unisoc nachbauen (unser `cpu_pm`-Versuch vom November fragte zu früh) – dann darf wieder tief geschlafen werden;
-Dienst früher starten (jetzt erst nach `sysinit`, trusty kommt trotzdem erst danach).
+**Erste Abhilfe (mittags):** `redmi-kein-tiefschlaf.service` schaltete `cpu-pd` beim Start ab. Kostet Strom im
+Leerlauf; bleibt nur als Notlösung im Repo und wird nicht mehr aktiviert.
+
+**Die saubere Lösung (abends): `trusty-pm.ko`, gebaut nach Unisocs `trusty-pm.c`.** Vor jedem Tiefschlaf fragt
+der Kern trusty (`SMC_FC_CPU_CAN_DOWN`). Antwortet trusty mit **0** („ich bin hier“), bleibt der Kern wach.
+Der Versuch vom November hatte die Antwort andersherum gelesen.
+
+| Test (Handy 2) | Ergebnis |
+|---|---|
+| nur zählen, Leerlauf | trusty antwortet immer `1` (darf schlafen) |
+| Tiefschlaf an, **alle anderen Abhilfen aus**, `trustytest 60` | **60 von 60 ok**, 2278 Tiefschlafphasen, 254 × „resident“ abgefangen |
+| drei Neustarts mit Sensorhub und Modem, Tiefschlaf an | alle ok, je etwa 180–220 Tiefschlafphasen in 5 s |
+
+Damit spart das Handy im Leerlauf wieder Strom. `taskset -c 0`, `wach_halten` und der Anklopfer stecken noch in
+den Skripten; sie sind jetzt überflüssig und fliegen in einem eigenen Schritt raus. Für den Test ohne sie:
+`REDMI_OHNE_HILFE=1 redmi-modem.py trustytest 60` (vorher Modem anhalten, `trustytest` schickt `UNLOCK_DDR`).
+Einzelheiten: kernel/trusty-test/README.md, „27.12. abends“.
 
 Dank: Das Vorgehen deckt sich mit dem unabhängigen Bring-up auf dem TECNO Spark Go 1 (KL4, ebenfalls UMS9230,
 `KSN2redawew/mainline-KL4`) – dort mit den WWAN-Modulen (`/dev/wwan0at0`, `wwan0…13`), dem nächsten Schritt hier.
@@ -428,7 +445,8 @@ Dank: Das Vorgehen deckt sich mit dem unabhängigen Bring-up auf dem TECNO Spark
    nach der Freigabe nicht los? Kandidaten: Startadresse/Remap des Kerns (wo liegt für ihn Adresse 0?), ein Schritt,
    den Android vorher macht (z. B. über `/dev/modem`, Reihenfolge pmsys/Modem, `dspreset`) ❓.
 8. 26.12.: ✅ Modem läuft und antwortet (s. o.). 27.12.: ✅ Gerätebaum-Patch 0073 und Modul in der Config.
-   27.12.: ✅ Start als Dienst, trusty-Hänger behoben (cpu-pd aus).
+   27.12.: ✅ Start als Dienst, trusty-Hänger behoben – sauber mit `trusty-pm.ko`, Tiefschlaf bleibt an.
+   Offen: `taskset`/`wach_halten`/Anklopfer aus den Skripten entfernen.
    Offen: WWAN-Module (wie KL4), `lte_nv`/`lte_time` bedienen (ohne Rückschreiben), `seth_lte` als Netzwerkschnittstelle,
    Verhalten beim Herunterfahren, Test auf Handy 1.
 

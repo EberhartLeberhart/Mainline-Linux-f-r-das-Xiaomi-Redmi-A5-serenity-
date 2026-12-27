@@ -97,9 +97,9 @@ oder beim Schließen wieder auf.
 **Werkzeuge für die Fehlersuche** (nicht für den Normalbetrieb):
 - `trusty-core.c`: Schalter `spur=1` (jeder Aufruf an trusty mit Ergebnis ins Log) und
   `/sys/devices/platform/trusty/anklopfen` (`echo N` = NOP auf CPU N, `echo -1` = auf allen CPUs)
-- `trusty-pm.c`: erster Versuch über die `cpu_pm`-Kette (`SMC_FC_CPU_CAN_DOWN`). Reichte nur mit `alle=1`,
-  und das heißt in Wahrheit „Tiefschlaf immer aus“ (für fremde CPUs meldet trusty immer „resident“).
-  Durch `wach_halten` überholt, **nicht laden**; bleibt als Nachweis im Repo.
+- `trusty-pm.c`: erster Versuch über die `cpu_pm`-Kette (`SMC_FC_CPU_CAN_DOWN`). Reichte damals nur mit `alle=1`.
+  **27.12.:** Der Fehler war die Lesart der Antwort (0 heißt „resident“, nicht „darf“). Neu geschrieben nach
+  Unisocs Original, jetzt die eigentliche Lösung (siehe unten) und wird **mitgeladen**.
 
 **Ablauf für den Sensorhub** mit `werkzeuge/handy/kbc.py` (Nachrichtenformat siehe SENSORHUB.md):
 
@@ -119,4 +119,29 @@ Zeitgeber kommt auf einem anderen Kern an, trusty läuft dort weiter und schläf
 Kern vorher stromlos (`cpu-pd`), wacht trusty nie wieder auf. Mit `cpu-pd` aus, bevor trusty geladen wird:
 180 von 180 Aufrufen ok. Dienst `werkzeuge/handy/redmi-kein-tiefschlaf.service`, Einzelheiten in MODEM.md.
 Unisocs `SMC_RESCHEDULE` (im Treiber nur für `CONFIG_64BIT_ONLY_CPU`) einzuschalten, machte es schlimmer.
+
+## 27.12. abends: `trusty-pm` – die saubere Lösung
+
+Unisocs `drivers/trusty/trusty-pm.c` (Realme-Kernel, GPL) fragt im PSCI-Aufruf `CPU_SUSPEND` über einen
+Android-Haken:
+
+    resident = !trusty_fast_call32(NULL, SMC_FC_CPU_CAN_DOWN, cpu, 0, 0);   /* resident -> -EPERM */
+
+**0 heißt „trusty ist hier, Kern bleibt wach“**, alles andere „darf schlafen“. Unser Versuch vom November hat
+genau andersherum gelesen. `trusty-pm.c` ist jetzt danach gebaut: in der `cpu_pm`-Kette (läuft in
+`cpuidle-psci` unmittelbar vor dem PSCI-Aufruf), nur für den eigenen Kern, bei „resident“ WFI und Abbruch.
+
+Gemessen auf Handy 2:
+
+| Test | Ergebnis |
+|---|---|
+| nur zählen (`sperren=0`), 10 s Leerlauf mit Tiefschlaf | 304 Abfragen, alle Antwort `1` (darf), auf allen 8 Kernen |
+| `sperren=1`, Tiefschlaf an, **ohne** `wach_halten`/Anklopfer/`taskset`, `trustytest 60` | **60 von 60 ok**, 2278 Tiefschlafphasen, 254 × „resident“ (CPU 0–7: 24, 13, 0, 25, 38, 4, 50, 100) |
+| drei Neustarts mit Sensorhub und Modem, Tiefschlaf an | alle ok, 177–219 Tiefschlafphasen in 5 s, 28–71 × verhindert |
+
+Parameter unter `/sys/module/trusty_pm/parameters/`: `sperren` (Voreinstellung an, im Betrieb umschaltbar),
+`verhindert`, `erlaubt`, `antworten` (Anzahl 0 / 1 / >1 / <0), `letzte` und `pro_cpu` je Kern.
+Geladen wird es per `werkzeuge/handy/redmi-trusty-pm-modprobe.conf` (`softdep trusty post: trusty_pm`)
+automatisch direkt nach `trusty`. `trusty-pm.ko` gehört wie die anderen Module nach
+`/lib/modules/$(uname -r)/extra/`.
 

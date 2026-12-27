@@ -262,12 +262,17 @@ TABELLE = 0x1d0
 LADEART_MODEM = 0x2
 CMD_VERIFY_ALL, CMD_UNLOCK_DDR = 0, 2
 
+# 27.12.: REDMI_OHNE_HILFE=1 schaltet wach_halten und anklopfer ab - nur zum Testen von trusty-pm.ko
+OHNE_HILFE = os.environ.get('REDMI_OHNE_HILFE') == '1'
+
 class wach_halten:
     """Tiefschlaf der CPUs (cpuidle state1+) waehrend trusty-Aufrufen aus - sonst wacht trusty aus seinem
     'sleep 50ms' nicht mehr auf (26.12., Handy 2: haengt in kbc_stop_cp; wie die wach_halten-Luecke von Handy 1)."""
     def __enter__(self):
         import glob
         self.alt = {}
+        if OHNE_HILFE:
+            return self
         for f in glob.glob('/sys/devices/system/cpu/cpu*/cpuidle/state[1-9]/disable'):
             try:
                 self.alt[f] = open(f).read().strip()
@@ -297,7 +302,7 @@ class anklopfer:
         self.th.start()
         return self
     def _klopfen(self):
-        if self.stop.wait(1.0):
+        if OHNE_HILFE or self.stop.wait(1.0):
             return
         while not self.stop.wait(0.5):
             try:
