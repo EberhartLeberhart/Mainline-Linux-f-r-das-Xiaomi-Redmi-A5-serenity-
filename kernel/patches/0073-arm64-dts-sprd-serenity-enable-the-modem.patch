@@ -1,0 +1,32 @@
+From f51be29dd6071d84779f13b92e39daadb16f263f Mon Sep 17 00:00:00 2001
+From: EberhartLeberhart <eberhartleberhart585@gmail.com>
+Date: Sun, 27 Dec 2026 12:54:04 +0100
+Subject: [PATCH] arm64: dts: sprd: serenity: enable the modem
+
+Enable the integrated modem (PUBCP). The sprd_modem remoteproc driver loads the firmware, powers up the pubcp domain and starts the SIPC partner on mailbox channel 2. On this phone the locked start bits are released by trusty (VERIFY_ALL); see MODEM.md in the project repository. Tested on 26.12.2026: the modem answers AT commands.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01W8YQkFAqgbw689knydrHtG
+---
+ arch/arm64/boot/dts/sprd/ums9230-xiaomi-serenity.dts | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/sprd/ums9230-xiaomi-serenity.dts b/arch/arm64/boot/dts/sprd/ums9230-xiaomi-serenity.dts
+index 294bb0053..1281fbe76 100644
+--- a/arch/arm64/boot/dts/sprd/ums9230-xiaomi-serenity.dts
++++ b/arch/arm64/boot/dts/sprd/ums9230-xiaomi-serenity.dts
+@@ -301,3 +301,11 @@ otg_vbus: usb-otg-vbus {
+ 		};
+ 	};
+ };
++
++/*
++ * Modem (PUBCP): Ottos remoteproc-Treiber (sprd_modem) laedt die Firmware, schaltet die Stromdomaene ein und
++ * startet den SIPC-Partner auf Mailbox 2. Die gesperrten Startbits loest auf diesem Geraet trusty (VERIFY_ALL).
++ */
++&modem {
++	status = "okay";
++};
+-- 
+2.43.0
+
