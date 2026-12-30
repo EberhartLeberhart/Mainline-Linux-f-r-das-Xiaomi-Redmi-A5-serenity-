@@ -12,6 +12,7 @@
 #   redmi-sensorhub.sh an       Schalter auf an (gibt auch einen gesperrten Start wieder frei)
 #   redmi-sensorhub.sh aus      Schalter auf aus (wirkt ab dem naechsten Start)
 #   redmi-sensorhub.sh status   Schalter, Dienst, M4, Sensoren, Kalibrierung
+#   redmi-sensorhub.sh sichern  Speicher und Zustand des M4 sichern (nur lesen, fuer die Fehlersuche)
 #   redmi-sensorhub.sh kalibrieren
 #                               Beschleunigungssensor in sechs Lagen messen und den Versatz in
 #                               /etc/redmi/sensorhub.conf speichern (fragt vorher; braucht ein Terminal)
@@ -67,6 +68,46 @@ pmsys_rproc() { for r in /sys/class/remoteproc/remoteproc*; do [ "$(cat $r/name 
 pmsys_laeuft() { r=$(pmsys_rproc); [ -n "$r" ] && [ "$(cat $r/state)" = running ]; }
 accel_da() { grep -qs '^sprd-shub-accel$' /sys/bus/iio/devices/iio:device*/name; }
 fehler() { log "FEHLER: $*"; rm -f $MARKE; exit 1; }
+# M4 starten: UNLOCK_DDR (haelt ihn an und oeffnet die DDR-Firewall) -> sprd_pmsys -> VERIFY_ALL
+m4_starten() {
+    timeout 30 python3 $KBC ddr >/dev/null || fehler "UNLOCK_DDR"
+    log "UNLOCK_DDR ok"
+    modprobe sprd_pmsys || fehler "modprobe sprd_pmsys"
+    warte 15 pmsys_laeuft || fehler "sprd_pmsys hat nicht geladen"
+    log "Startcode und pm_sys geladen"
+    timeout 30 python3 $KBC pruefen >/dev/null || fehler "VERIFY_ALL"
+    warte 5 python3 $KBC laeuft || fehler "M4 bleibt im Reset"
+    log "VERIFY_ALL ok, M4 laeuft"
+    # Die Firmware braucht nach dem Start etwas Zeit fuer ihre Kanaele. Ohne Pause lief das erste
+    # Senden von sprd_shub nach 15 s in eine Zeitueberschreitung (-110, 29.11.).
+    sleep 3
+}
+# Bleibt der M4 stumm (selten, 27.12.: Startbit "laeuft", aber keine Antwort und keine Lebenszeichen), den
+# Zustand fuer die Fehlersuche sichern: sein eigenes Log steht in seinem Speicher (ab 0x88000000, Klartext,
+# z. B. "sensorhub_main: start!"). Nur lesen. Ein Neustart des M4 im laufenden Betrieb haengt das Handy auf
+# (29.12.), und nur sprd_shub neu laden hilft nicht (Kanal bleibt belegt) - also kein zweiter Anlauf.
+FEHLERDIR=/var/lib/redmi/sensorhub-fehler
+m4_sichern() {
+    d=$FEHLERDIR/$(date +%Y%m%d-%H%M%S); mkdir -p $d || return
+    python3 -c "
+import mmap,os
+fd=os.open('/dev/mem',os.O_RDONLY|os.O_SYNC)
+m=mmap.mmap(fd,0x300000,mmap.MAP_SHARED,mmap.PROT_READ,offset=0x88000000)
+open('$d/m4speicher.bin','wb').write(m[:])" 2>/dev/null
+    grep 641c0000.mailbox /proc/interrupts > $d/mailbox.txt 2>/dev/null
+    dmesg > $d/dmesg.txt 2>/dev/null
+    python3 $KBC zustand > $d/zustand.txt 2>&1
+    # nur die letzten 5 Fehlerfaelle behalten (je ~3 MB)
+    ls -1d $FEHLERDIR/*/ 2>/dev/null | head -n -5 | xargs -r rm -rf
+    log "M4-Zustand gesichert in $d"
+}
+# sprd_shub laden und auf die Sensorliste warten; 0 = Sensoren da
+sensoren_holen() {
+    modprobe sprd_shub || fehler "modprobe sprd_shub"
+    # Die Sensor-Module laedt udev, sobald der Hub seine Liste geschickt hat; zur Sicherheit auch hier.
+    warte 25 grep -qs '^sprd-shub-proximity$\|^sprd-shub-accel$' /sys/bus/iio/devices/iio:device*/name || return 1
+    modprobe sprd_shub_accel 2>/dev/null; modprobe sprd_shub_magn 2>/dev/null
+}
 
 case "$1" in
 pruefen)
@@ -87,42 +128,24 @@ starten)
         for m in $TRUSTY; do modprobe $m || fehler "modprobe $m"; sleep 1; done
         warte 10 test -e /dev/trusty-ipc-dev0 || fehler "/dev/trusty-ipc-dev0 kam nicht"
         warte 20 test -e /dev/disk/by-partlabel/pm_sys_a || fehler "Partition pm_sys_a fehlt"
+        # ohne trusty-pm bleibt trusty im Tiefschlaf haengen (MODEM.md, 27.12.) - dann lieber gar nicht starten
+        test -d /sys/module/trusty_pm || fehler "trusty_pm nicht geladen (/etc/modprobe.d/redmi-trusty-pm.conf?)"
 
-        # 27.12.: trusty-Aufrufe fest auf CPU 0 - sonst bleibt trusty gelegentlich in "sleep 50ms" haengen
-        # (beim Modem gemessen: ohne etwa jeder 10.-20. Aufruf, mit taskset 90 von 90 ok; MODEM.md)
-        timeout 30 taskset -c 0 python3 $KBC ddr >/dev/null || fehler "UNLOCK_DDR"
-        log "UNLOCK_DDR ok"
-
-        modprobe sprd_pmsys || fehler "modprobe sprd_pmsys"
-        warte 15 pmsys_laeuft || fehler "sprd_pmsys hat nicht geladen"
-        log "Startcode und pm_sys geladen"
-
-        timeout 30 taskset -c 0 python3 $KBC pruefen >/dev/null || fehler "VERIFY_ALL"
-        warte 5 python3 $KBC laeuft || fehler "M4 bleibt im Reset"
-        log "VERIFY_ALL ok, M4 laeuft"
-        # Die Firmware braucht nach dem Start etwas Zeit fuer ihre Kanaele. Ohne Pause lief das erste
-        # Senden von sprd_shub nach 15 s in eine Zeitueberschreitung (-110, 29.11.).
-        sleep 3
+        m4_starten
     fi
 
-    # Zwei Anlaeufe: scheitert sprd_shub beim ersten Senden, nach einer Pause neu laden.
-    for versuch in 1 2; do
-        modprobe sprd_shub || fehler "modprobe sprd_shub"
-        # Die Sensor-Module laedt udev, sobald der Hub seine Liste geschickt hat; zur Sicherheit auch hier.
-        if warte 25 grep -qs '^sprd-shub-proximity$\|^sprd-shub-accel$' /sys/bus/iio/devices/iio:device*/name; then
-            modprobe sprd_shub_accel 2>/dev/null; modprobe sprd_shub_magn 2>/dev/null
-            break
-        fi
-        [ $versuch = 2 ] && fehler "Sensoren kamen nicht (Board-ID? siehe dmesg)"
-        log "keine Sensorliste - zweiter Anlauf"
-        rmmod sprd_shub_magn sprd_shub_accel sprd_shub 2>/dev/null
-        sleep 5
-    done
+    if ! sensoren_holen; then
+        m4_sichern
+        fehler "keine Sensorliste - M4 antwortet nicht (Zustand gesichert, siehe SENSORHUB.md)"
+    fi
     warte 20 accel_da || fehler "Beschleunigungssensor kam nicht"
     rm -f $MARKE
     k=$(kal_wert)
     if [ -n "$k" ]; then kal_setzen "$k" && log "Kalibrierung gesetzt: $k" || log "FEHLER: Kalibrierung \"$k\" nicht gesetzt"; fi
     log "fertig: $(cat /sys/bus/iio/devices/iio:device*/name | grep '^sprd-shub' | tr '\n' ' ')" ;;
+sichern)
+    # M4-Speicher und Zustand jetzt sichern (nur lesen; zum Vergleich mit einem Fehlerfall)
+    m4_sichern ;;
 an)
     setzen an; rm -f $MARKE; log "an (wirkt beim naechsten Start; jetzt: systemctl start redmi-sensorhub)" ;;
 aus)

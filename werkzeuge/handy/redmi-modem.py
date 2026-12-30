@@ -262,63 +262,7 @@ TABELLE = 0x1d0
 LADEART_MODEM = 0x2
 CMD_VERIFY_ALL, CMD_UNLOCK_DDR = 0, 2
 
-# 27.12.: REDMI_OHNE_HILFE=1 schaltet wach_halten und anklopfer ab - nur zum Testen von trusty-pm.ko
-OHNE_HILFE = os.environ.get('REDMI_OHNE_HILFE') == '1'
-
-class wach_halten:
-    """Tiefschlaf der CPUs (cpuidle state1+) waehrend trusty-Aufrufen aus - sonst wacht trusty aus seinem
-    'sleep 50ms' nicht mehr auf (26.12., Handy 2: haengt in kbc_stop_cp; wie die wach_halten-Luecke von Handy 1)."""
-    def __enter__(self):
-        import glob
-        self.alt = {}
-        if OHNE_HILFE:
-            return self
-        for f in glob.glob('/sys/devices/system/cpu/cpu*/cpuidle/state[1-9]/disable'):
-            try:
-                self.alt[f] = open(f).read().strip()
-                open(f, 'w').write('1')
-            except OSError:
-                pass
-        return self
-    def __exit__(self, *a):
-        for f, v in self.alt.items():
-            try:
-                open(f, 'w').write(v)
-            except OSError:
-                pass
-
-ANKLOPFEN = '/sys/devices/platform/trusty/anklopfen'
-KLOPF_STATISTIK = [0]
-
-class anklopfer:
-    """27.12.: trusty bleibt manchmal in 'sleep 50ms' haengen (zufaellig, verschiedene CPUs, trotz wach_halten).
-    Vermutung: Sein Weck-Interrupt (SGI 13) kommt nur auf CPU 0 an (/proc/interrupts), auf anderen Kernen geht er
-    verloren. Abhilfe (Idee von DS): solange die Anfrage offen ist, alle 0,25 s auf JEDEM Kern einen NOP an trusty
-    schicken (anklopfen -1) - dann laeuft trusty weiter, egal auf welchem Kern er schlaeft."""
-    def __enter__(self):
-        import threading
-        self.stop = threading.Event()
-        self.th = threading.Thread(target=self._klopfen, daemon=True)
-        self.th.start()
-        return self
-    def _klopfen(self):
-        if OHNE_HILFE or self.stop.wait(1.0):
-            return
-        while not self.stop.wait(0.5):
-            try:
-                with open(ANKLOPFEN, 'w') as f:
-                    f.write('-1')
-                KLOPF_STATISTIK[0] += 1
-            except OSError:
-                return
-    def __exit__(self, *a):
-        self.stop.set(); self.th.join()
-
 def trusty_senden(cmd, t):
-    with wach_halten(), anklopfer():
-        return _trusty_senden(cmd, t)
-
-def _trusty_senden(cmd, t):
     import fcntl
     assert len(t) == TABELLE
     assert t[0x150:0x1c0] == bytes(0x70), 'pmsys-Eintrag muss leer bleiben'
@@ -585,20 +529,19 @@ def trustytest(n):
     import time
     gut = 0
     for i in range(n):
-        KLOPF_STATISTIK[0] = 0; t0 = time.monotonic()
-        with wach_halten(), anklopfer():
-            fd = os.open(GERAET, os.O_RDWR)
-            try:
-                import fcntl
-                fcntl.ioctl(fd, TIPC_IOC_CONNECT, DIENST)
-                os.write(fd, struct.pack('<I', CMD_UNLOCK_DDR) + bytes(tabelle_modem(False)))
-                a = os.read(fd, 256)
-            finally:
-                os.close(fd)
+        t0 = time.monotonic()
+        fd = os.open(GERAET, os.O_RDWR)
+        try:
+            import fcntl
+            fcntl.ioctl(fd, TIPC_IOC_CONNECT, DIENST)
+            os.write(fd, struct.pack('<I', CMD_UNLOCK_DDR) + bytes(tabelle_modem(False)))
+            a = os.read(fd, 256)
+        finally:
+            os.close(fd)
         r = struct.unpack_from('<I', a, 0)[0]
         ok = r == CMD_UNLOCK_DDR | 1; gut += ok
-        print('   Lauf %2d: Antwort %#x %s  %.2f s  angeklopft %dx' % (i + 1, r, 'ok' if ok else 'FALSCH',
-              time.monotonic() - t0, KLOPF_STATISTIK[0]), flush=True)
+        print('   Lauf %2d: Antwort %#x %s  %.2f s' % (i + 1, r, 'ok' if ok else 'FALSCH',
+              time.monotonic() - t0), flush=True)
     print('Ergebnis: %d von %d ok' % (gut, n))
     return gut == n
 
