@@ -387,6 +387,22 @@ Kanal in dem Moment angemeldet ist (`xa_load`), sonst wird die Nachricht verworf
 ewig, und Linux hält den Kanal für offen. Nächster Schritt: die vorhandenen `dev_dbg`-Meldungen von
 `sprd_sipc` („remote side is opening channel %d“) einschalten und beim nächsten Fehler vergleichen.
 
+**1.1.2027: zwei verschiedene Fehler.** Mit eingeschalteten `dev_dbg`-Meldungen von `sprd_sipc_core.c`
+(`CFLAGS_sprd_sipc_core.o += -DDEBUG`, nur diese Datei – sonst meldet `sbuf` jede Sensormessung) zeigt jeder Start
+den Kanalaufbau: Der M4 öffnet 22, 6, 5, 4, 7, Linux beantwortet 6, 5, 4, 7 innerhalb weniger Millisekunden.
+Kanal 22 bleibt **immer** unbeantwortet, auch bei gesunden Starts (Linux kennt ihn nicht, vermutlich GNSS) –
+also nicht die Ursache.
+
+1. **Fehlalarm im Skript (behoben):** `warte 25 grep … /sys/bus/iio/devices/iio:device*/name` – die Shell erweitert
+   das Muster nur **einmal** beim Aufruf. Erscheinen die Sensor-Geräte einen Augenblick nach `modprobe sprd_shub`,
+   prüfte `grep` 25 s lang nur `iio:device0`, und ein gesunder Start galt als „M4 stumm“ (Hub hatte geantwortet,
+   alle Sensoren da). Jetzt `warte 25 sensoren_da` (Funktion, Muster bei jedem Versuch neu).
+2. **Der echte stumme M4** (27.12., 31.12.): `failed to send command header: -110`, keine Versionsantwort, Mailbox
+   steht. Danach mehrere saubere Starts; noch nicht wieder aufgetreten. Das Debug-Modul bleibt drauf.
+
+`redmi-dauertest.sh` macht den Neustart-Test in einer Zeile (bei Erfolg Neustart, sonst Stehenbleiben mit
+Einordnung „Hub hat geantwortet“ / „echter stummer M4 (-110)“); `redmi-dauertest.sh pruefen` nur anzeigen.
+
 **Jetzt:** Bleibt der M4 stumm, sichert `redmi-sensorhub.sh` seinen Speicher (3 MB), Mailbox-Zähler, `dmesg`
 und das Startbit nach `/var/lib/redmi/sensorhub-fehler/<Zeit>/` (die letzten 5 Fälle) und meldet den Fehler –
 kein zweiter Anlauf. Von Hand: `redmi-sensorhub.sh sichern`. Beim nächsten Fehler zeigt das Log, wie weit der
