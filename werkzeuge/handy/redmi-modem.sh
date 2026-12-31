@@ -3,7 +3,7 @@
 #
 # Ablauf (siehe MODEM.md, "26.12.: Das Modem spricht"):
 #   trusty-Module -> redmi-modem.py otto (Firmware-Dateien, UNLOCK_DDR, modprobe sprd_modem, cpcmdline, VERIFY_ALL)
-#   -> AT-Kanaele lte_at0..5 als /dev/modem-at0..5 bereitstellen
+#   -> AT-Kanaele lte_at0..5 als WWAN-Anschluesse /dev/wwan0at0..5 (Namen /dev/modem-at0..5) bereitstellen
 # Das Funkteil bleibt aus (CFUN 0); dieses Skript schaltet es nie ein.
 #
 # Schalter: /etc/redmi/modem.conf  MODEM=an | MODEM=aus   (wirkt beim Start)
@@ -33,20 +33,32 @@ modem_rproc() { for r in /sys/class/remoteproc/remoteproc*; do [ "$(cat $r/name 
 modem_laeuft() { r=$(modem_rproc); [ -n "$r" ] && [ "$(cat $r/state)" = running ]; }
 fehler() { log "FEHLER: $*"; rm -f $MARKE; exit 1; }
 
-# AT-Kanaele an rpmsg_char binden und feste Namen /dev/modem-atN anlegen
+# AT-Kanaele als WWAN-AT-Anschluesse (31.12.): Ottos rpmsg_wwan_ctrl bindet sich ueber den Geraetebaum
+# (sprd,spipe-at/-nv/-time/-diag) beim Modemstart selbst an alle Kanaele -> /dev/wwan0at0..5, wwan0sprdnv0,
+# wwan0sprdtime0, wwan0sprddiag0. Der Treiber reicht nur durch und antwortet nichts selbst. Standardprogramme
+# wie ModemManager erkennen die Anschluesse. /dev/modem-atN zeigt auf wwan0atN (die Ports entstehen in der
+# Reihenfolge der Kanaele lte_at0..5). Ohne WWAN-Treiber wie bisher ueber rpmsg_char (/dev/rpmsgN).
 at_kanaele() {
-    modprobe rpmsg_char 2>/dev/null
+    modprobe rpmsg_wwan_ctrl 2>/dev/null
+    warte 10 test -e /dev/wwan0at0
     n=0
-    for d in /sys/bus/rpmsg/devices/remoteproc*:sipc.*.sbuf.lte_at*; do
-        [ -e "$d" ] || continue
-        k=$(basename $d); i=$(echo $k | sed 's/.*lte_at\([0-9]*\)\..*/\1/')
-        if [ ! -d $d/rpmsg ]; then
-            echo rpmsg_chrdev > $d/driver_override
-            echo $k > /sys/bus/rpmsg/drivers/rpmsg_chrdev/bind 2>/dev/null
-        fi
-        g=$(ls $d/rpmsg 2>/dev/null | head -1)
-        [ -n "$g" ] && ln -sf /dev/$g /dev/modem-at$i && n=$((n+1))
-    done
+    if [ -e /dev/wwan0at0 ]; then
+        for g in $(ls /dev | grep '^wwan0at[0-9]*$'); do
+            ln -sf /dev/$g /dev/modem-at${g#wwan0at} && n=$((n+1))
+        done
+    else
+        modprobe rpmsg_char 2>/dev/null
+        for d in /sys/bus/rpmsg/devices/remoteproc*:sipc.*.sbuf.lte_at*; do
+            [ -e "$d" ] || continue
+            k=$(basename $d); i=$(echo $k | sed 's/.*lte_at\([0-9]*\)\..*/\1/')
+            if [ ! -d $d/rpmsg ]; then
+                echo rpmsg_chrdev > $d/driver_override
+                echo $k > /sys/bus/rpmsg/drivers/rpmsg_chrdev/bind 2>/dev/null
+            fi
+            g=$(ls $d/rpmsg 2>/dev/null | head -1)
+            [ -n "$g" ] && ln -sf /dev/$g /dev/modem-at$i && n=$((n+1))
+        done
+    fi
     [ $n -gt 0 ]
 }
 
@@ -88,7 +100,7 @@ status)
     echo "Dienst:     $(systemctl is-active redmi-modem.service)"
     [ -e $MARKE ] && echo "Marke:      $(cat $MARKE) - Start laeuft gerade oder blieb haengen (dann gesperrt bis 'an')"
     r=$(modem_rproc); echo "remoteproc: ${r:-keiner} $( [ -n "$r" ] && cat $r/state)"
-    echo "AT-Kanaele: $(ls /dev/modem-at* 2>/dev/null | tr '\n' ' ')"
+    echo "AT-Kanaele: $(for l in /dev/modem-at*; do [ -e $l ] && printf "%s->%s " $(basename $l) $(basename $(readlink $l)); done)"
     if [ -e /dev/modem-at0 ]; then python3 $PY at AT 'AT+CFUN?' | sed 's/^/            /'; fi ;;
 *)
     echo "Aufruf: redmi-modem.sh an|aus|status"; exit 2 ;;

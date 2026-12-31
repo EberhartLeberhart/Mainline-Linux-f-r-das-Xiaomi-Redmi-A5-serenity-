@@ -427,6 +427,47 @@ Neustarts danach (Handy 2): Modem dreimal ok, trusty nie hängen geblieben. Beim
 Dank: Das Vorgehen deckt sich mit dem unabhängigen Bring-up auf dem TECNO Spark Go 1 (KL4, ebenfalls UMS9230,
 `KSN2redawew/mainline-KL4`) – dort mit den WWAN-Modulen (`/dev/wwan0at0`, `wwan0…13`), dem nächsten Schritt hier.
 
+## 31.12.: Das Modem als WWAN-Gerät, und wer unter Android `lte_nv`/`lte_time` bedient
+
+**WWAN:** Ottos Baum hat einen erweiterten `rpmsg_wwan_ctrl` (`drivers/net/wwan/`) mit Unisoc-Anschlusstypen
+(`WWAN_PORT_SPRDNV`, `…SPRDDIAG`, `…SPRDTIME`). Er bindet sich über den Gerätebaum (`sprd,spipe-at`, `-nv`,
+`-time`, `-diag`) beim Modemstart selbst an die Kanäle und reicht nur durch – er antwortet nichts selbst.
+Mit `CONFIG_RPMSG_WWAN_CTRL=m` (neu in der defconfig) sieht Linux das Modem wie jedes andere WWAN-Modem:
+
+```
+/sys/class/wwan: wwan0  wwan0at0 … wwan0at5  wwan0sprdnv0  wwan0sprdtime0  wwan0sprddiag0
+AT -> OK    AT+CFUN? -> +CFUN: 0    (ATI -> +CME ERROR: 4, kennt dieses Modem nicht)
+```
+
+`redmi-modem.sh` verknüpft `/dev/modem-atN` → `/dev/wwan0atN`; ohne WWAN-Treiber bleibt der alte Weg über
+`rpmsg_char`. Nach Neustart getestet (Handy 2). **ModemManager bleibt vorerst gesperrt**
+(`systemctl mask ModemManager`): Er würde das Modem sofort übernehmen und dabei CFUN verstellen. Das kommt erst
+als bewusster eigener Schritt. Im Baum liegt auch schon `rpmsg_wwan_net.c` (Datenkanäle, wie beim KL4) – für später.
+
+Zum Bauen nur dieser Module gegen einen laufenden Kernel muss der Versionsname stimmen (`modinfo -F vermagic`);
+`modules_prepare` bildet ihn neu aus dem git-Stand des Baums.
+
+**Mitgehört (nur gelesen, nichts gesendet):**
+
+| Kanal | Inhalt |
+|---|---|
+| `lte_nv` | 6 264 Bytes, Kennung `VNMR`, danach eine Liste von Versätzen (`0x1fc00`, `0x200d4`, …) im Bereich **runnv** – das Modem will geändertes Laufzeit-NV gespeichert haben |
+| `lte_time` | 28 Bytes, sieben Zahlen (`3, 8, 10, 12, 0x4c0, 4, 8`), Bedeutung offen |
+| `lte_diag0` | nichts |
+
+**Wer das unter Android bedient** (Texte aus `vendor_a`, nur gelesen, privat):
+- `cp_diskserver` („nvitemd“): Pakete mit Kennung, Kopf, Gruppe/Unternummer/Größe; schreibt geänderte Teile
+  nach `runtimenv1`/`runtimenv2` bzw. `fixnv1`/`fixnv2` (je mit Prüfsumme) und antwortet dem Modem. Die `.rc`
+  startet ihn nur im Kalibrier-/Werkstest-Modus; im Alltag startet ihn `modem_control` selbst
+  („control nvitemd! isStart“, `ctl.start vendor.cp_diskserver`). **Android schreibt Laufzeit-NV also zurück.**
+- `refnotify` (`/dev/spipe_lte8` = unser `lte_time`): Zeit vom AP ans Modem, Zeitzone vom Netz, Geräteinfos;
+  das Modem kann darüber sogar einen Neustart des AP anfordern.
+
+**Unser Weg:** NV wird **nicht** zurückgeschrieben (bewusste Abweichung von Android). Das Modem startet dann
+jedes Mal mit dem Original-NV, als wäre vor dem Speichern der Akku leer gewesen. Ob es ohne Antwort irgendwo
+hängen bleibt, ist offen. Vor dem Funkteil klären: Antwortformat von `cp_diskserver` (eine Bestätigung ohne
+Schreiben?) und `refnotify` (Uhrzeit liefern).
+
 ## Offen / nächste Schritte
 
 1. ~~Dateiversatz der `modem`-Daten~~ ✅ 11.10.: ganze Datei ab 0 nach `0x8B000000` (s. o.).
@@ -454,6 +495,7 @@ Dank: Das Vorgehen deckt sich mit dem unabhängigen Bring-up auf dem TECNO Spark
 8. 26.12.: ✅ Modem läuft und antwortet (s. o.). 27.12.: ✅ Gerätebaum-Patch 0073 und Modul in der Config.
    27.12.: ✅ Start als Dienst, trusty-Hänger behoben – sauber mit `trusty-pm.ko`, Tiefschlaf bleibt an.
    28.12.: ✅ alte Abhilfen (`taskset`, `wach_halten`, Anklopfer) entfernt.
-   Offen: WWAN-Module (wie KL4), `lte_nv`/`lte_time` bedienen (ohne Rückschreiben), `seth_lte` als Netzwerkschnittstelle,
-   Verhalten beim Herunterfahren, Test auf Handy 1.
+   31.12.: ✅ WWAN-Gerät (`/dev/wwan0at0…5`), `lte_nv`/`lte_time` mitgehört und ihre Android-Dienste gelesen.
+   Offen: `lte_nv`/`lte_time` beantworten (ohne Rückschreiben), ModemManager (bewusst, wegen CFUN),
+   `seth_lte` über `rpmsg_wwan_net` als Netzwerkschnittstelle, Test auf Handy 1.
 
