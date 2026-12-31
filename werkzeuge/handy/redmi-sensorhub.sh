@@ -67,6 +67,10 @@ warte() { n=$1; shift; i=0; while [ $i -lt $n ]; do "$@" && return 0; sleep 1; i
 pmsys_rproc() { for r in /sys/class/remoteproc/remoteproc*; do [ "$(cat $r/name 2>/dev/null)" = pmsys ] && echo $r; done; }
 pmsys_laeuft() { r=$(pmsys_rproc); [ -n "$r" ] && [ "$(cat $r/state)" = running ]; }
 accel_da() { grep -qs '^sprd-shub-accel$' /sys/bus/iio/devices/iio:device*/name; }
+# Die Muster-Erweiterung (iio:device*) muss bei JEDEM Versuch neu passieren - darum eine Funktion. Steht sie
+# direkt hinter "warte", erweitert die Shell sie nur einmal beim Aufruf (1.1.2027: dann sah die Pruefung nur
+# iio:device0, die Sensoren kamen Sekundenbruchteile spaeter, und der Start galt faelschlich als gescheitert).
+sensoren_da() { grep -qs '^sprd-shub-proximity$\|^sprd-shub-accel$' /sys/bus/iio/devices/iio:device*/name; }
 fehler() { log "FEHLER: $*"; rm -f $MARKE; exit 1; }
 # M4 starten: UNLOCK_DDR (haelt ihn an und oeffnet die DDR-Firewall) -> sprd_pmsys -> VERIFY_ALL
 m4_starten() {
@@ -105,7 +109,7 @@ open('$d/m4speicher.bin','wb').write(m[:])" 2>/dev/null
 sensoren_holen() {
     modprobe sprd_shub || fehler "modprobe sprd_shub"
     # Die Sensor-Module laedt udev, sobald der Hub seine Liste geschickt hat; zur Sicherheit auch hier.
-    warte 25 grep -qs '^sprd-shub-proximity$\|^sprd-shub-accel$' /sys/bus/iio/devices/iio:device*/name || return 1
+    warte 25 sensoren_da || return 1
     modprobe sprd_shub_accel 2>/dev/null; modprobe sprd_shub_magn 2>/dev/null
 }
 
