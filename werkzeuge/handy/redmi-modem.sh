@@ -63,10 +63,10 @@ starten)
     mkdir -p "$(dirname $MARKE)" && date '+%d.%m. %H:%M:%S' > $MARKE && sync
     for m in $TRUSTY; do modprobe $m || fehler "modprobe $m"; sleep 1; done
     warte 10 test -e /dev/trusty-ipc-dev0 || fehler "/dev/trusty-ipc-dev0 kam nicht"
+    # ohne trusty-pm bleibt trusty im Tiefschlaf haengen (MODEM.md, 27.12.) - dann lieber gar nicht starten
+    test -d /sys/module/trusty_pm || fehler "trusty_pm nicht geladen (/etc/modprobe.d/redmi-trusty-pm.conf?)"
     warte 20 sh -c 'ls /dev/disk/by-partlabel/l_modem_* >/dev/null 2>&1' || fehler "Partition l_modem fehlt"
-    # 27.12.: trusty-Aufrufe fest auf CPU 0 (taskset). Ohne das blieb trusty etwa jeden 10.-20. Aufruf in
-    # "sleep 50ms" haengen; mit taskset 90 von 90 Aufrufen ok (Ursache noch nicht ganz verstanden, MODEM.md).
-    timeout 120 taskset -c 0 python3 -u $PY otto > /run/redmi-modem-start.log 2>&1 || { tail -5 /run/redmi-modem-start.log; fehler "redmi-modem.py otto (Protokoll: /run/redmi-modem-start.log)"; }
+    timeout 120 python3 -u $PY otto > /run/redmi-modem-start.log 2>&1 || { tail -5 /run/redmi-modem-start.log; fehler "redmi-modem.py otto (Protokoll: /run/redmi-modem-start.log)"; }
     warte 10 modem_laeuft || fehler "remoteproc modem laeuft nicht"
     warte 20 at_kanaele || fehler "keine AT-Kanaele (lte_at*) - hat das Modem sich gemeldet?"
     rm -f $MARKE
@@ -74,9 +74,9 @@ starten)
 stoppen)
     # beim Herunterfahren: Modem ueber trusty anhalten (die Startbits sind fuer Linux gesperrt), dann remoteproc stoppen
     modem_laeuft || exit 0
-    # trusty-Aufruf fest auf CPU 0 (siehe starten) und kurz begrenzen. Haengt er trotzdem, ist corereset zu dem
-    # Zeitpunkt schon gesetzt (27.12. beobachtet) - das Modem steht dann trotzdem.
-    taskset -c 0 timeout 15 python3 $PY anhalten || log "WARNUNG: anhalten ueber trusty nicht bestaetigt"
+    # trusty-Aufruf kurz begrenzen. Haengt er trotzdem, ist corereset zu dem Zeitpunkt schon gesetzt
+    # (27.12. beobachtet) - das Modem steht dann trotzdem.
+    timeout 15 python3 $PY anhalten || log "WARNUNG: anhalten ueber trusty nicht bestaetigt"
     r=$(modem_rproc); [ -n "$r" ] && echo stop > $r/state 2>/dev/null
     log "angehalten" ;;
 an)

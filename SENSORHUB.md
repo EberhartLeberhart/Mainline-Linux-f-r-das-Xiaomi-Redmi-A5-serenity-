@@ -205,7 +205,7 @@ Läufe nötig. Der CPU-Fix (Patch 0059, `couple_clusters = Y`) ist auf dem Testk
 unbeantwortet ist, und hebt sie bei der Antwort wieder auf. Ergebnis: `UNLOCK_DDR` beantwortet ohne
 `trusty-pm` und ohne Handbehelf, `wach_mal 2` (Verbinden + Nachricht), `wach_offen 0` danach, im Leerlauf
 285 Tiefschlaf-Phasen in 5 s. ~~`trusty-pm` ist damit überholt.~~ 27.12.: `wach_halten` reichte beim Modem
-nicht; die Lösung ist das berichtigte `trusty-pm` (s. o.).
+nicht; die Lösung ist das berichtigte `trusty-pm` (s. o.). 28.12.: `wach_halten` aus `trusty-ipc` entfernt.
 
 ## Etappe 5: Sensorhub starten (27.11.)
 
@@ -342,3 +342,38 @@ die Messung geführt durch und speichert den Versatz in `/etc/redmi/sensorhub.co
 - Gelegentlich liefert die erste Einzelabfrage `EAGAIN`, wenn gleichzeitig ein anderer Leser den Sensor
   einschaltet ❓
 - Ob die Mailbox-Zähler bei `641c0000` überhaupt zu diesem Kanal gehören ❓
+
+## Der M4 bleibt manchmal stumm (27.–30.12.)
+
+Etwa bei jedem 5.–10. Start kommt die Sensorliste nicht. Befund (Handy 2, 27.12.):
+
+| | Fehlerfall | Gesund |
+|---|---|---|
+| Startbit (AON `0x8c`) | läuft | läuft |
+| erste Anfrage von `sprd_shub` (`0xc4`) | nach 15 s `-110`, auch nach 18 s keine Antwort | Antwort |
+| Mailbox-Leitung 26 / 27 | 49 / 57, beide stehen | 68 / 56 → 57 → 58 (etwa alle 10 s ein Lebenszeichen) |
+| `pm_log0` | 0 Bytes | 0 Bytes (sagt also nichts) |
+
+Der M4 ist also aus dem Reset, kommt aber nicht richtig hoch oder bleibt früh stehen.
+
+- **Der alte zweite Anlauf half nie:** `sprd_shub` neu laden scheitert an `channel 0 is in use` (`-12`), der
+  Kanal des ersten Versuchs bleibt belegt. Entfernt.
+- **Den M4 im laufenden Betrieb neu starten hängt das Handy auf** (29.12.: `sprd_shub` und `sprd_pmsys`
+  entladen, `UNLOCK_DDR` ok, beim erneuten Laden von `sprd_pmsys` riss die Verbindung ab, Neustart nur per
+  Ein-/Aus-Taste). Nicht wiederholen.
+- **Ausgeschlossen:** Linux schaltet nichts ab (`clk_ignore_unused`, `pd_ignore_unused`, kein Regler wird
+  abgeschaltet, eine Stromdomäne für den M4 kennt Linux gar nicht). Sperren: Unser Gerätebaum hat
+  `hwspinlock@64910000` wie Android, ADC (Sperre 4) und eFuse (12) nutzen sie; der ADI-Bus selbst hat auch
+  bei Android keine (`no hardware spinlock supplied` ist dort genauso).
+- **Aus der Firmware (nur gelesen, privat):** `pm_sys` enthält neben dem Sensorhub einen großen GNSS-Teil,
+  läuft auf ThreadX mit Watchdog („SP Alive“), schreibt bei Fehlern Assert-Zeilen und einen Registerauszug.
+  Treiber für mehrere Bestückungen (Beschleunigung `stk8327`/`bma510`/`mir3da`, Kompass
+  `af6133e`/`qmc6308`/`mmc5603`, SAR `hx9034`); beim Start probiert sie alle durch, die I2C-Fehler der nicht
+  verbauten Chips sind normal.
+- **Das Log des M4 steht im Klartext in seinem Speicher** (Bereich ab `0x88000000`, Zeilen
+  `0x<Zeitstempel>:<Text>`, z. B. `sensorhub_main: start!`, `mag_qmc6308_sensor_check_id: check id successed!`).
+
+**Jetzt:** Bleibt der M4 stumm, sichert `redmi-sensorhub.sh` seinen Speicher (3 MB), Mailbox-Zähler, `dmesg`
+und das Startbit nach `/var/lib/redmi/sensorhub-fehler/<Zeit>/` (die letzten 5 Fälle) und meldet den Fehler –
+kein zweiter Anlauf. Von Hand: `redmi-sensorhub.sh sichern`. Beim nächsten Fehler zeigt das Log, wie weit der
+M4 gekommen ist. Bis dahin hilft bei fehlenden Sensoren ein Neustart.

@@ -91,7 +91,7 @@ Kanal von `/dev/trusty-ipc-devN` eine Anfrage (Verbinden oder Nachricht) unbeant
 oder beim Schließen wieder auf.
 
 - Schalter `wach_halten` (Voreinstellung an), Zähler `wach_mal`, gerade wartende Kanäle `wach_offen`
-  (`/sys/module/trusty_ipc/parameters/`)
+  (`/sys/module/trusty_ipc/parameters/`) – **28.12.: wieder entfernt**, `trusty-pm` (unten) ersetzt es
 - Gemessen: `UNLOCK_DDR` beantwortet, danach 285 Tiefschlaf-Phasen in 5 s, `wach_offen` = 0
 
 **Werkzeuge für die Fehlersuche** (nicht für den Normalbetrieb):

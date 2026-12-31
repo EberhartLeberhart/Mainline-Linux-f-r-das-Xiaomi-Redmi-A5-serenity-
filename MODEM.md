@@ -371,8 +371,10 @@ install -m 644 kernel/trusty-test/trusty-pm.ko /lib/modules/$(uname -r)/extra/; 
 install -m 644 werkzeuge/handy/modem.conf /etc/redmi/          # Schalter, Voreinstellung aus
 systemctl daemon-reload; systemctl enable redmi-modem; redmi-modem.sh an
 ```
-(Bis 27.12. mittags stand hier `redmi-kein-tiefschlaf.service`. Der ist durch `trusty-pm` ersetzt, siehe unten;
-wer ihn schon aktiviert hat: `systemctl disable redmi-kein-tiefschlaf`.)
+(Bis 27.12. mittags stand hier `redmi-kein-tiefschlaf.service`. Der ist durch `trusty-pm` ersetzt und seit 28.12.
+aus dem Repo entfernt; wer ihn aktiviert hat: `systemctl disable redmi-kein-tiefschlaf;
+rm /etc/systemd/system/redmi-kein-tiefschlaf.service`. `trusty-ipc.ko` neu bauen und einspielen – die alte Fassung
+hat noch die PM-QoS-Sperre.)
 
 **trusty hing zufällig in „sleep 50ms“** (etwa jeder 10.–20. Aufruf, Start oder Herunterfahren blieb stehen).
 Gefunden über das Protokoll eines Hängers:
@@ -412,10 +414,15 @@ Der Versuch vom November hatte die Antwort andersherum gelesen.
 | Tiefschlaf an, **alle anderen Abhilfen aus**, `trustytest 60` | **60 von 60 ok**, 2278 Tiefschlafphasen, 254 × „resident“ abgefangen |
 | drei Neustarts mit Sensorhub und Modem, Tiefschlaf an | alle ok, je etwa 180–220 Tiefschlafphasen in 5 s |
 
-Damit spart das Handy im Leerlauf wieder Strom. `taskset -c 0`, `wach_halten` und der Anklopfer stecken noch in
-den Skripten; sie sind jetzt überflüssig und fliegen in einem eigenen Schritt raus. Für den Test ohne sie:
-`REDMI_OHNE_HILFE=1 redmi-modem.py trustytest 60` (vorher Modem anhalten, `trustytest` schickt `UNLOCK_DDR`).
-Einzelheiten: kernel/trusty-test/README.md, „27.12. abends“.
+Damit spart das Handy im Leerlauf wieder Strom. Einzelheiten: kernel/trusty-test/README.md, „27.12. abends“.
+
+**28.12.: Die alten Abhilfen sind raus.** `taskset -c 0` (Skripte), `wach_halten` und der Anklopfer
+(`redmi-modem.py`), die PM-QoS-Sperre `wach_halten` in `trusty-ipc` und `redmi-kein-tiefschlaf.service` sind
+entfernt; `trusty-pm` macht das allein. Statt der Abhilfen prüfen `redmi-modem.sh` und `redmi-sensorhub.sh` vor
+dem ersten trusty-Aufruf, ob `trusty_pm` geladen ist, und brechen sonst mit einer klaren Meldung ab.
+Neustarts danach (Handy 2): Modem dreimal ok, trusty nie hängen geblieben. Beim dritten Start blieb der
+**Sensorhub** stumm – das ist ein eigener, seltener Fehler des M4 (SENSORHUB.md, „Der M4 bleibt manchmal stumm“).
+`trustytest N` gibt es weiter als Dauertest (vorher Modem anhalten, er schickt `UNLOCK_DDR`).
 
 Dank: Das Vorgehen deckt sich mit dem unabhängigen Bring-up auf dem TECNO Spark Go 1 (KL4, ebenfalls UMS9230,
 `KSN2redawew/mainline-KL4`) – dort mit den WWAN-Modulen (`/dev/wwan0at0`, `wwan0…13`), dem nächsten Schritt hier.
@@ -446,7 +453,7 @@ Dank: Das Vorgehen deckt sich mit dem unabhängigen Bring-up auf dem TECNO Spark
    den Android vorher macht (z. B. über `/dev/modem`, Reihenfolge pmsys/Modem, `dspreset`) ❓.
 8. 26.12.: ✅ Modem läuft und antwortet (s. o.). 27.12.: ✅ Gerätebaum-Patch 0073 und Modul in der Config.
    27.12.: ✅ Start als Dienst, trusty-Hänger behoben – sauber mit `trusty-pm.ko`, Tiefschlaf bleibt an.
-   Offen: `taskset`/`wach_halten`/Anklopfer aus den Skripten entfernen.
+   28.12.: ✅ alte Abhilfen (`taskset`, `wach_halten`, Anklopfer) entfernt.
    Offen: WWAN-Module (wie KL4), `lte_nv`/`lte_time` bedienen (ohne Rückschreiben), `seth_lte` als Netzwerkschnittstelle,
    Verhalten beim Herunterfahren, Test auf Handy 1.
 
