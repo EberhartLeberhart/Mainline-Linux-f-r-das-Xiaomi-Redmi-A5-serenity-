@@ -369,6 +369,8 @@ install -m 644 werkzeuge/handy/redmi-modem-modprobe.conf /etc/modprobe.d/redmi-m
 install -m 644 werkzeuge/handy/redmi-trusty-pm-modprobe.conf /etc/modprobe.d/redmi-trusty-pm.conf
 install -m 644 kernel/trusty-test/trusty-pm.ko /lib/modules/$(uname -r)/extra/; depmod -a
 install -m 644 werkzeuge/handy/modem.conf /etc/redmi/          # Schalter, Voreinstellung aus
+install -m 644 werkzeuge/handy/10-redmi-wwan-aus.network /etc/systemd/network/   # wwan* bleibt unten
+systemctl mask ModemManager 2>/dev/null                         # vorerst: würde CFUN verstellen
 systemctl daemon-reload; systemctl enable redmi-modem; redmi-modem.sh an
 ```
 (Bis 27.12. mittags stand hier `redmi-kein-tiefschlaf.service`. Der ist durch `trusty-pm` ersetzt und seit 28.12.
@@ -468,6 +470,26 @@ jedes Mal mit dem Original-NV, als wäre vor dem Speichern der Akku leer gewesen
 hängen bleibt, ist offen. Vor dem Funkteil klären: Antwortformat von `cp_diskserver` (eine Bestätigung ohne
 Schreiben?) und `refnotify` (Uhrzeit liefern).
 
+## 1.1.2027: Die Datenkanäle als Netzwerkgeräte
+
+Ottos `rpmsg_wwan_net` (`drivers/net/wwan/rpmsg_wwan_net.c`, 132 Zeilen, `CONFIG_RPMSG_WWAN_NET=m`, neu in der
+defconfig) bindet sich über den Gerätebaum (`sprd,seth`) an die 14 Datenkanäle und legt je ein
+Raw-IP-Netzwerkgerät an. Er sendet nur, wenn Linux ein Paket über eine **aktive** Schnittstelle verschickt;
+beim Laden schickt er nichts. Er wird beim Modemstart automatisch geladen.
+
+```
+wwan0 -> seth_lte0  …  wwan13 -> seth_lte13      alle DOWN, networkd: unmanaged
+```
+
+(Nicht verwechseln: das WWAN-Gerät `/sys/class/wwan/wwan0` mit den AT-Anschlüssen ist ein anderer Namensraum.)
+
+`systemd-networkd` läuft auf dem Handy. Damit keine Platzhalter-Regel die Geräte hochfährt und Pakete schickt,
+sperrt `10-redmi-wwan-aus.network` alle `wwan*` (`Unmanaged=yes`). Handy 2 nach Neustart: Modul geladen,
+14 Geräte, keines oben, Sensorhub und Modem ok.
+
+Zum Bauen nur dieses Moduls ohne den Versionsnamen zu verschieben (kein `modules_prepare`):
+`make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- M=drivers/net/wwan CONFIG_RPMSG_WWAN_NET=m modules`.
+
 ## Offen / nächste Schritte
 
 1. ~~Dateiversatz der `modem`-Daten~~ ✅ 11.10.: ganze Datei ab 0 nach `0x8B000000` (s. o.).
@@ -496,6 +518,7 @@ Schreiben?) und `refnotify` (Uhrzeit liefern).
    27.12.: ✅ Start als Dienst, trusty-Hänger behoben – sauber mit `trusty-pm.ko`, Tiefschlaf bleibt an.
    28.12.: ✅ alte Abhilfen (`taskset`, `wach_halten`, Anklopfer) entfernt.
    31.12.: ✅ WWAN-Gerät (`/dev/wwan0at0…5`), `lte_nv`/`lte_time` mitgehört und ihre Android-Dienste gelesen.
+   1.1.2027: ✅ `seth_lte0…13` als Netzwerkgeräte `wwan0…13` (unten, von networkd ausgenommen).
    Offen: `lte_nv`/`lte_time` beantworten (ohne Rückschreiben), ModemManager (bewusst, wegen CFUN),
-   `seth_lte` über `rpmsg_wwan_net` als Netzwerkschnittstelle, Test auf Handy 1.
+   Test auf Handy 1.
 
