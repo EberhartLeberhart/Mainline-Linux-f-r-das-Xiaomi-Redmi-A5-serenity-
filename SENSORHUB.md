@@ -373,6 +373,20 @@ Der M4 ist also aus dem Reset, kommt aber nicht richtig hoch oder bleibt früh s
 - **Das Log des M4 steht im Klartext in seinem Speicher** (Bereich ab `0x88000000`, Zeilen
   `0x<Zeitstempel>:<Text>`, z. B. `sensorhub_main: start!`, `mag_qmc6308_sensor_check_id: check id successed!`).
 
+**31.12.: erster gesicherter Fehlerfall.** Das Log im Fehlerfall ist **Zeile für Zeile gleich** mit dem gesunden:
+beide genau 225 Zeilen – das ist der feste **Init-Log-Puffer** der Firmware („init log buffer is full“), er zeigt
+nur den Start, nicht wo der M4 später stehen bleibt. Der SAR-Chip `hx9034` (`bus_id=0`, Adresse `0x1B`)
+antwortet **auch im gesunden Fall nicht** (`UNKNOW_CHIP_ID`) – auf dieser Variante nicht erreichbar, also
+nicht die Ursache. Der M4 kommt im Fehlerfall durch die ganze Sensorsuche; Mailbox diesmal nur 8/8 (gesund
+68/56, erster Fehler 49/57).
+
+Im Log stehen außerdem `smsg: smsg_ch_open 0-4 waiting other core` (ebenso 0-5, 0-6, 0-22): Der M4 öffnet
+seine Kanäle zu Linux und wartet auf die Antwort. Ottos SIPC-Treiber antwortet auf ein „Öffnen“ nur, wenn der
+Kanal in dem Moment angemeldet ist (`xa_load`), sonst wird die Nachricht verworfen, ohne zweiten Versuch.
+❓ **Verdacht: Wettlauf beim Kanalaufbau** – geht das Öffnen von Kanal 4 (`shub_main`) verloren, wartet der M4
+ewig, und Linux hält den Kanal für offen. Nächster Schritt: die vorhandenen `dev_dbg`-Meldungen von
+`sprd_sipc` („remote side is opening channel %d“) einschalten und beim nächsten Fehler vergleichen.
+
 **Jetzt:** Bleibt der M4 stumm, sichert `redmi-sensorhub.sh` seinen Speicher (3 MB), Mailbox-Zähler, `dmesg`
 und das Startbit nach `/var/lib/redmi/sensorhub-fehler/<Zeit>/` (die letzten 5 Fälle) und meldet den Fehler –
 kein zweiter Anlauf. Von Hand: `redmi-sensorhub.sh sichern`. Beim nächsten Fehler zeigt das Log, wie weit der
