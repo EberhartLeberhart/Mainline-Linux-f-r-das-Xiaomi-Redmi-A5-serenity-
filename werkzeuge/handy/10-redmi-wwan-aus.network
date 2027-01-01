@@ -1,0 +1,7 @@
+# Redmi A5: Modem-Datenkanaele (rpmsg_wwan_net) nicht von networkd anfassen lassen.
+# Sie sollen unten bleiben, bis ModemManager sie bewusst benutzt.
+[Match]
+Name=wwan*
+
+[Link]
+Unmanaged=yes
