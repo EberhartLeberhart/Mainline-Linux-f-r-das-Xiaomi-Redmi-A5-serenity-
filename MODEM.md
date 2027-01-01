@@ -347,7 +347,7 @@ AT+CFUN?   ->  +CFUN: 0               (Funkteil aus)
 ```
 
 **Regeln bleiben:** Firmware, NV und Kalibrierung unverändert; Funkteil bleibt aus (`CFUN` nicht ändern), bis das ein
-eigener, bewusster Schritt ist; keine NV-Rückschreibung (`lte_nv` wird nicht bedient).
+eigener, bewusster Schritt ist; keine NV-Rückschreibung (`lte_nv` wird seit 1.1.2027 nur quittiert, nie geschrieben).
 
 ## 27.12.: Start als Dienst, und warum trusty manchmal hing
 
@@ -370,6 +370,9 @@ install -m 644 werkzeuge/handy/redmi-trusty-pm-modprobe.conf /etc/modprobe.d/red
 install -m 644 kernel/trusty-test/trusty-pm.ko /lib/modules/$(uname -r)/extra/; depmod -a
 install -m 644 werkzeuge/handy/modem.conf /etc/redmi/          # Schalter, Voreinstellung aus
 install -m 644 werkzeuge/handy/10-redmi-wwan-aus.network /etc/systemd/network/   # wwan* bleibt unten
+install -m 755 werkzeuge/handy/redmi-nvquittung.py /usr/local/lib/redmi/
+install -m 644 werkzeuge/handy/redmi-nvquittung.service /etc/systemd/system/     # NV quittieren, nichts schreiben
+systemctl enable redmi-nvquittung
 systemctl mask ModemManager 2>/dev/null                         # vorerst: würde CFUN verstellen
 systemctl daemon-reload; systemctl enable redmi-modem; redmi-modem.sh an
 ```
@@ -490,6 +493,31 @@ sperrt `10-redmi-wwan-aus.network` alle `wwan*` (`Unmanaged=yes`). Handy 2 nach 
 Zum Bauen nur dieses Moduls ohne den Versionsnamen zu verschieben (kein `modules_prepare`):
 `make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- M=drivers/net/wwan CONFIG_RPMSG_WWAN_NET=m modules`.
 
+## 1.1.2027: NV-Wünsche quittieren, ohne zu schreiben
+
+Aus `cp_diskserver` gelesen (Maschinencode, nur zur Interoperabilität; nichts davon im Repo):
+
+- **Paket** = 20 Bytes Kopf (Kennung `VNMR`, 0, Gruppe, Teilnummer, Länge) + Daten. Eine Gruppe beginnt mit
+  Teilnummer 0, jedes weitere Paket zählt eins hoch.
+- Im Datenstrom stehen **Einträge** zu 20 Bytes: Typ 0 = Anfang (Startnummer, Bereich), Typ 1 = Daten (ab Sektor,
+  Anzahl Sektoren zu 512 Bytes, danach die Rohdaten), Typ 2 = Schluss. Die Nummern laufen lückenlos.
+- **Antwort** = 36 Bytes: Kopf des letzten Pakets mit Länge 1 + Statusbyte (1 = weiter bzw. gespeichert,
+  0 = Fehler). Sie kommt, wenn ein Paket mitten in einem Eintrag endet, am Schluss und bei Fehlern.
+
+Ohne Antwort fängt das Modem alle 10–12 s mit einer neuen Gruppe von vorn an. **`redmi-nvquittung.py`** spielt
+den Protokoll-Teil nach, **verwirft die Daten** und antwortet wie das Original. Es öffnet nur
+`/dev/wwan0sprdnv0`, kein Blockgerät, keine Partition – einen Schreibweg gibt es nicht. Protokolliert wird nur,
+welche Stellen das Modem speichern wollte. Handy 2, nach Neustart als Dienst:
+
+```
+Schluss: Bereich 2 wollte 3 Stuecke speichern: 0x400+0x200, 0x10000+0x200, 0x21200+0x200
+-> NICHTS geschrieben, quittiert
+```
+
+Danach keine neuen Versuche mehr; `AT` → `OK`, `AT+CFUN?` → 0. Die NV-Partitionen bleiben unverändert, das Modem
+startet jedes Mal mit dem Original. `redmi-nvquittung.py lauschen 30` zeigt nur, was beantwortet würde.
+`redmi-nvquittung.service` läuft nach dem Modem-Dienst; ist das Modem aus, beendet er sich still.
+
 ## Offen / nächste Schritte
 
 1. ~~Dateiversatz der `modem`-Daten~~ ✅ 11.10.: ganze Datei ab 0 nach `0x8B000000` (s. o.).
@@ -519,6 +547,7 @@ Zum Bauen nur dieses Moduls ohne den Versionsnamen zu verschieben (kein `modules
    28.12.: ✅ alte Abhilfen (`taskset`, `wach_halten`, Anklopfer) entfernt.
    31.12.: ✅ WWAN-Gerät (`/dev/wwan0at0…5`), `lte_nv`/`lte_time` mitgehört und ihre Android-Dienste gelesen.
    1.1.2027: ✅ `seth_lte0…13` als Netzwerkgeräte `wwan0…13` (unten, von networkd ausgenommen).
-   Offen: `lte_nv`/`lte_time` beantworten (ohne Rückschreiben), ModemManager (bewusst, wegen CFUN),
+   1.1.2027: ✅ `lte_nv` wird quittiert, ohne zu schreiben (`redmi-nvquittung`).
+   Offen: `lte_time` beantworten (`refnotify`), ModemManager (bewusst, wegen CFUN),
    Test auf Handy 1.
 

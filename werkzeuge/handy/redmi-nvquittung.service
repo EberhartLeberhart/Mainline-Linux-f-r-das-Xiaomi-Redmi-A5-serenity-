@@ -1,0 +1,12 @@
+[Unit]
+Description=Redmi A5: NV-Wuensche des Modems quittieren, ohne etwas zu schreiben
+After=redmi-modem.service
+Requires=redmi-modem.service
+
+[Service]
+ExecStart=/usr/bin/python3 -u /usr/local/lib/redmi/redmi-nvquittung.py quittieren
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
