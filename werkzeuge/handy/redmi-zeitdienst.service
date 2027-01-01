@@ -1,0 +1,12 @@
+[Unit]
+Description=Redmi A5: Zeit-Anfragen des Modems beantworten (wie refnotify)
+After=redmi-modem.service
+Requires=redmi-modem.service
+
+[Service]
+ExecStart=/usr/bin/python3 -u /usr/local/lib/redmi/redmi-zeitdienst.py antworten
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

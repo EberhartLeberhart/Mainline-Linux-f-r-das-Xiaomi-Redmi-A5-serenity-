@@ -373,6 +373,9 @@ install -m 644 werkzeuge/handy/10-redmi-wwan-aus.network /etc/systemd/network/  
 install -m 755 werkzeuge/handy/redmi-nvquittung.py /usr/local/lib/redmi/
 install -m 644 werkzeuge/handy/redmi-nvquittung.service /etc/systemd/system/     # NV quittieren, nichts schreiben
 systemctl enable redmi-nvquittung
+install -m 755 werkzeuge/handy/redmi-zeitdienst.py /usr/local/lib/redmi/
+install -m 644 werkzeuge/handy/redmi-zeitdienst.service /etc/systemd/system/     # Uhrzeit/Datum ans Modem
+systemctl enable redmi-zeitdienst
 systemctl mask ModemManager 2>/dev/null                         # vorerst: würde CFUN verstellen
 systemctl daemon-reload; systemctl enable redmi-modem; redmi-modem.sh an
 ```
@@ -518,6 +521,33 @@ Danach keine neuen Versuche mehr; `AT` → `OK`, `AT+CFUN?` → 0. Die NV-Partit
 startet jedes Mal mit dem Original. `redmi-nvquittung.py lauschen 30` zeigt nur, was beantwortet würde.
 `redmi-nvquittung.service` läuft nach dem Modem-Dienst; ist das Modem aus, beendet er sich still.
 
+## 2.1.2027: Das Modem bekommt Uhrzeit und Datum
+
+Aus `refnotify` gelesen (nur zur Interoperabilität): Nachrichten auf `lte_time` (`/dev/wwan0sprdtime0`) haben
+8 Bytes Kopf (Typ, Gesamtlänge) und danach Nutzdaten. Das Modem schickt **einmal kurz nach dem Start** drei:
+
+| Typ | Bedeutung | Antwort (wie `refnotify`) |
+|---|---|---|
+| 3 | Uhrzeit? | 12 Bytes: 3, 12, Sekunde, Minute, Stunde, Zeitzone |
+| 10 | Laufzeitzähler des Modems | keine (Android reicht ihn nur an lokale Programme weiter) |
+| 4 | Datum? | 14 Bytes: 4, 14, Tag, Monat 1–12, Jahr (u16), Wochentag (0 = Sonntag), Zeitzone |
+
+Android nimmt `/dev/rtc0` (UTC), die Zeitzone kommt aus `persist.vendor.sys.modemtz` (meist leer → 0).
+Über denselben Kanal kann das Modem auch einen **Neustart des AP** verlangen (Typ 5 und 8) – bei uns wird das
+**nur protokolliert, nie ausgeführt**.
+
+`redmi-zeitdienst.py` beantwortet Typ 3 und 4 mit der Systemzeit in UTC, Zeitzone 0 (`lauschen [s]` zeigt nur).
+Als Dienst nach Neustart (Handy 2):
+
+```
+Modem: Typ 3 (Uhrzeit)          Antwort 030000000c0000002f1c1700   (23:28:47 UTC)
+Modem: Typ 10 (Laufzeitzaehler) Daten be040000
+Modem: Typ 4 (Datum)            Antwort 040000000e0000000101eb070500   (1.1.2027, Freitag)
+```
+
+Danach `AT` → `OK`, `AT+CFUN?` → 0. Zusammen mit der NV-Quittung bekommt das Modem damit alles, was es unter
+Android vom AP erwartet. Die Uhr des Handys muss dafür stimmen (Handy 2: stimmte auf die Sekunde).
+
 ## Offen / nächste Schritte
 
 1. ~~Dateiversatz der `modem`-Daten~~ ✅ 11.10.: ganze Datei ab 0 nach `0x8B000000` (s. o.).
@@ -548,6 +578,7 @@ startet jedes Mal mit dem Original. `redmi-nvquittung.py lauschen 30` zeigt nur,
    31.12.: ✅ WWAN-Gerät (`/dev/wwan0at0…5`), `lte_nv`/`lte_time` mitgehört und ihre Android-Dienste gelesen.
    1.1.2027: ✅ `seth_lte0…13` als Netzwerkgeräte `wwan0…13` (unten, von networkd ausgenommen).
    1.1.2027: ✅ `lte_nv` wird quittiert, ohne zu schreiben (`redmi-nvquittung`).
-   Offen: `lte_time` beantworten (`refnotify`), ModemManager (bewusst, wegen CFUN),
+   2.1.2027: ✅ `lte_time` beantwortet (`redmi-zeitdienst`).
+   Offen: ModemManager (bewusst, wegen CFUN),
    Test auf Handy 1.
 
