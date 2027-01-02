@@ -21,6 +21,9 @@
 #                            SIPC-Zuhoerer auf Mailbox 2) -> cpcmdline wie Android -> trusty VERIFY_ALL
 #   redmi-modem.py at BEFEHL...  - AT-Abfragen ueber /dev/modem-at0 (nur Abfragen: "AT", "AT+CGMR", alles mit "?";
 #                            Befehle, die etwas einstellen, werden verweigert; 15-stellige Nummern werden maskiert)
+#   redmi-modem.py pin     - SIM-PIN verdeckt abfragen und EINMAL senden (nie angezeigt/protokolliert; zeigt vorher die
+#                            verbleibenden Versuche und sendet nicht, wenn nur noch einer uebrig ist). Aufruf mit "ssh -t".
+#   redmi-modem.py flugmodus | minimal - CFUN=4 (SIM lesbar, Funk aus) bzw. CFUN=0. Funk an gibt es hier nicht.
 #   redmi-modem.py anhalten - Modem ueber trusty anhalten (UNLOCK_DDR haelt den Kern im Reset), z. B. beim Herunterfahren
 #   redmi-modem.py trustytest N - N-mal UNLOCK_DDR (Ladeart Modem) hintereinander, mit Zeit und Anklopf-Zaehler
 #                            (Dauertest fuer das Haengen in "sleep 50ms"; haelt dabei das Modem an)
@@ -490,35 +493,93 @@ def otto():
     pubcp()
     return ok
 
-AT_ERLAUBT = ('AT', 'AT+CGMR', 'ATI', 'AT+CMEE?', 'AT+CPIN?')
+AT_ERLAUBT = ('AT', 'AT+CGMR', 'ATI', 'AT+CMEE?', 'AT+CPIN?', 'AT+CPINR', 'AT+CPINR="SIM PIN"', 'AT+CPINR="SIM PUK"')   # CPINR: nur Versuchszaehler lesen
 
-def at(befehle, geraet='/dev/modem-at0'):
-    import select, re
+AT_GERAET = '/dev/modem-at0'
+
+def at_roh(b, geraet=AT_GERAET):
+    """Einen AT-Befehl senden und die Antwort als Text zurueckgeben - ohne etwas anzuzeigen oder zu protokollieren."""
+    import select
     if not os.path.exists(geraet):
         sys.exit('%s fehlt - Modem nicht gestartet? (redmi-modem.sh status)' % geraet)
+    fd = os.open(geraet, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        os.write(fd, b.encode() + b'\r'); a = b''
+        for _ in range(10):
+            r, _, _ = select.select([fd], [], [], 0.5)
+            if r:
+                try:
+                    a += os.read(fd, 4096)
+                except BlockingIOError:
+                    pass
+            if a.rstrip().endswith((b'OK', b'ERROR')) or b'ERROR:' in a:
+                break
+    finally:
+        os.close(fd)
+    return a.decode('ascii', 'replace')
+
+def maskieren(t):
+    import re
+    # IMEI, IMSI, ICCID, Telefonnummern: jede Ziffernfolge ab 10 Stellen -> erste 2 und letzte 4 bleiben
+    t = re.sub(r'(?<!\d)(\d{2})(\d{4,})(\d{4})(?!\d)', lambda m: m.group(1) + '*' * len(m.group(2)) + m.group(3), t)
+    return ' | '.join(z.strip() for z in t.replace('\r', '\n').split('\n') if z.strip())
+
+def at(befehle, geraet=AT_GERAET):
     for b in befehle:
         b = b.strip()
         if not (b.upper() in AT_ERLAUBT or b.endswith('?')):
             print('%-12s -> VERWEIGERT (nur Abfragen; Funkteil und Einstellungen bleiben unberuehrt)' % b)
             continue
-        fd = os.open(geraet, os.O_RDWR | os.O_NONBLOCK)
-        try:
-            os.write(fd, b.encode() + b'\r'); a = b''
-            for _ in range(10):
-                r, _, _ = select.select([fd], [], [], 0.5)
-                if r:
-                    try:
-                        a += os.read(fd, 4096)
-                    except BlockingIOError:
-                        pass
-                if a.rstrip().endswith((b'OK', b'ERROR')) or b'ERROR:' in a:
-                    break
-        finally:
-            os.close(fd)
-        t = a.decode('ascii', 'replace')
-        t = re.sub(r'\b(\d{2})\d{9}(\d{4})\b', r'\1*********\2', t)          # IMEI o. ae. maskieren
-        t = ' | '.join(z.strip() for z in t.replace('\r', '\n').split('\n') if z.strip())
-        print('%-12s -> %s' % (b, t))
+        print('%-12s -> %s' % (b, maskieren(at_roh(b, geraet))))
+
+def funk(stufe):
+    """CFUN bewusst setzen. Erlaubt sind nur 0 (minimal) und 4 (Flugmodus) - in beiden bleibt das Funkteil aus.
+    Funk an (CFUN=1) gibt es hier absichtlich nicht."""
+    wert = {'minimal': 0, 'flugmodus': 4}[stufe]
+    print('AT+CFUN?     -> %s' % maskieren(at_roh('AT+CFUN?')))
+    print('AT+CFUN=%d    -> %s   (%s, Funkteil bleibt aus)' % (wert, maskieren(at_roh('AT+CFUN=%d' % wert)), stufe))
+    print('AT+CFUN?     -> %s' % maskieren(at_roh('AT+CFUN?')))
+
+def pin():
+    """SIM-PIN eingeben: verdeckt abfragen, nie anzeigen oder protokollieren, genau ein Versuch,
+    nicht senden, wenn nur noch ein Versuch uebrig ist."""
+    import getpass, re
+    st = at_roh('AT+CPIN?')
+    print('AT+CPIN?     -> %s' % maskieren(st))
+    if 'READY' in st:
+        print('SIM ist bereit - keine PIN noetig.'); return True
+    if 'PUK' in st:
+        print('Die SIM will die PUK. Das macht dieses Werkzeug absichtlich nicht - bitte in einem anderen Handy entsperren.')
+        return False
+    if 'SIM PIN' not in st:
+        print('Das Modem fragt gerade keine PIN ab (z. B. im Zustand CFUN=0 oder ohne SIM) - nichts gesendet.')
+        return False
+    z = at_roh('AT+CPINR="SIM PIN"')
+    if '+CPINR' not in z:
+        z = at_roh('AT+CPINR')                       # manche Modems wollen den Befehl ohne Argument
+    m = re.search(r'\+CPINR:\s*"?SIM PIN"?\s*,\s*(\d+)', z)
+    versuche = int(m.group(1)) if m else None
+    if versuche is None:
+        print('Verbleibende Versuche: unbekannt (AT+CPINR -> %s)' % maskieren(z))
+        if input('Trotzdem EINEN Versuch machen? Tippe "ja": ').strip() != 'ja':
+            print('abgebrochen, nichts gesendet'); return False
+    else:
+        print('Verbleibende Versuche: %d' % versuche)
+        if versuche <= 1:
+            print('Nur noch ein Versuch - das Werkzeug sendet nichts (sonst droht die PUK-Sperre).')
+            return False
+    p = getpass.getpass('SIM-PIN (wird nicht angezeigt): ')
+    if not re.fullmatch(r'\d{4,8}', p):
+        print('Eine PIN hat 4 bis 8 Ziffern - nichts gesendet.'); return False
+    at_roh('ATE0')                                   # kein Echo: sonst schickt das Modem die PIN zurueck
+    a = at_roh('AT+CPIN="%s"' % p)
+    p = None
+    ergebnis = [z.strip() for z in a.replace('\r', '\n').split('\n') if z.strip() in ('OK', 'ERROR') or z.strip().startswith('+CME ERROR')]
+    print('PIN gesendet -> %s' % (' | '.join(ergebnis) or 'keine Antwort'))
+    import time; time.sleep(2)
+    st = at_roh('AT+CPIN?')
+    print('AT+CPIN?     -> %s' % maskieren(st))
+    return 'READY' in st
 
 def anhalten():
     ok = trusty_senden(CMD_UNLOCK_DDR, tabelle_modem(False))
@@ -556,6 +617,10 @@ if __name__ == '__main__':
         pubcp()
     elif sys.argv[1:2] == ['at'] and len(sys.argv) > 2:
         at(sys.argv[2:])
+    elif sys.argv[1:] == ['pin']:
+        sys.exit(0 if pin() else 1)
+    elif sys.argv[1:] in (['flugmodus'], ['minimal']):
+        funk(sys.argv[1])
     elif sys.argv[1:2] == ['trustytest'] and len(sys.argv) == 3:
         sys.exit(0 if trustytest(int(sys.argv[2])) else 2)
     elif sys.argv[1:] == ['anhalten']:
@@ -567,4 +632,4 @@ if __name__ == '__main__':
     elif sys.argv[1:] == ['beobachten']:
         sys.exit(0 if beobachten() else 2)
     else:
-        sys.exit('redmi-modem.py plan | laden | zustand | pubcp | starten | beobachten | otto | at BEFEHL... | anhalten')
+        sys.exit('redmi-modem.py plan | laden | zustand | pubcp | starten | beobachten | otto | at BEFEHL... | pin | flugmodus | minimal | anhalten')
