@@ -376,7 +376,11 @@ systemctl enable redmi-nvquittung
 install -m 755 werkzeuge/handy/redmi-zeitdienst.py /usr/local/lib/redmi/
 install -m 644 werkzeuge/handy/redmi-zeitdienst.service /etc/systemd/system/     # Uhrzeit/Datum ans Modem
 systemctl enable redmi-zeitdienst
-systemctl mask ModemManager 2>/dev/null                         # vorerst: würde CFUN verstellen
+install -m 644 werkzeuge/handy/77-redmi-mm-ignorieren.rules /etc/udev/rules.d/   # sprd-Kanäle nicht für ModemManager
+systemctl mask ModemManager 2>/dev/null                         # vorerst gesperrt, siehe „ModemManager“ unten
+# ModemManager installieren, ohne dass er sofort startet:
+#   systemctl mask ModemManager; printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d; chmod 755 /usr/sbin/policy-rc.d
+#   apt-get install -y --no-install-recommends modemmanager; rm /usr/sbin/policy-rc.d
 systemctl daemon-reload; systemctl enable redmi-modem; redmi-modem.sh an
 ```
 (Bis 27.12. mittags stand hier `redmi-kein-tiefschlaf.service`. Der ist durch `trusty-pm` ersetzt und seit 28.12.
@@ -548,6 +552,35 @@ Modem: Typ 4 (Datum)            Antwort 040000000e0000000101eb070500   (1.1.2027
 Danach `AT` → `OK`, `AT+CFUN?` → 0. Zusammen mit der NV-Quittung bekommt das Modem damit alles, was es unter
 Android vom AP erwartet. Die Uhr des Handys muss dafür stimmen (Handy 2: stimmte auf die Sekunde).
 
+## 2.1.2027: ModemManager erkennt das Modem
+
+ModemManager 1.23.4 (Ubuntu 24.04), installiert mit `systemctl mask` und einer vorübergehenden `policy-rc.d`,
+damit er nicht von selbst startet. Test von Hand: `ModemManager --debug` für 70 s, ohne „Enable“, SIM draußen.
+
+**1. Lauf – Problem:** ModemManager hielt die Unisoc-Kanäle `wwan0sprdnv0`, `wwan0sprdtime0` und
+`wwan0sprddiag0` für AT-Anschlüsse und schickte `AT^SQPORT?` und alle 3 s `AT` hinein. Weil sie nie als AT
+antworten, wurde er mit dem Untersuchen nicht fertig und legte kein Modem an. Das Modem antwortete danach normal.
+**Abhilfe:** `77-redmi-mm-ignorieren.rules` setzt für `wwan*sprd*` `ID_MM_PORT_IGNORE=1`.
+
+**2. Lauf – erkannt:**
+
+```
+Modem/0 [Spreadtrum Communication CO.] V1.0.1-B7, plugin generic, primary port wwan0at4
+ports: wwan0at0…5 (at), wwan0sprddiag0/nv0/time0 (ignored)
+state: failed (sim-missing)   power state: off
+```
+
+In die sprd-Kanäle geschrieben: 0. **CFUN-Befehle: 0** – nur `AT+CFUN?` (→ 0). Sonst nur Einstellungen für die
+eigene Verbindung (`ATE0`, `ATV1`, `AT+CMEE=1`, `AT&C1`, `AT+CSCS="UCS2"`) und Abfragen (`AT+CGMI/CGMM/CGMR/CGSN`,
+`AT+GCAP` → `+CGSM`, `AT+CGDCONT=?` → 11 Profile IPv4/IPv6, `AT+CPIN?` → `+CME ERROR: 10` = keine SIM,
+`AT+CLCK`-Abfragen). Ohne SIM bleibt ModemManager bei „failed“ stehen und schaltet nichts.
+
+**ModemManager bleibt vorerst gesperrt.** Mit SIM liefe er bis „disabled“ weiter und dürfte dabei laut Doku den
+Flugmodus (`CFUN=4`, Funk aus) setzen; Funk an (`CFUN=1`) kommt erst mit „Enable“ (`mmcli -m 0 -e`). Das ist der
+nächste bewusste Schritt, zusammen mit der SIM. Von Hand testen (IMEI maskieren!):
+`udevadm trigger --action=add --subsystem-match=wwan; timeout 70 /usr/sbin/ModemManager --debug`, daneben
+`mmcli -m any`.
+
 ## Offen / nächste Schritte
 
 1. ~~Dateiversatz der `modem`-Daten~~ ✅ 11.10.: ganze Datei ab 0 nach `0x8B000000` (s. o.).
@@ -579,6 +612,7 @@ Android vom AP erwartet. Die Uhr des Handys muss dafür stimmen (Handy 2: stimmt
    1.1.2027: ✅ `seth_lte0…13` als Netzwerkgeräte `wwan0…13` (unten, von networkd ausgenommen).
    1.1.2027: ✅ `lte_nv` wird quittiert, ohne zu schreiben (`redmi-nvquittung`).
    2.1.2027: ✅ `lte_time` beantwortet (`redmi-zeitdienst`).
-   Offen: ModemManager (bewusst, wegen CFUN),
+   2.1.2027: ✅ ModemManager erkennt das Modem (von Hand, ohne SIM; sprd-Kanäle per udev ausgenommen).
+   Offen: SIM und ModemManager freigeben (bewusst, wegen CFUN),
    Test auf Handy 1.
 
