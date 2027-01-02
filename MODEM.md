@@ -581,6 +581,30 @@ nächste bewusste Schritt, zusammen mit der SIM. Von Hand testen (IMEI maskieren
 `udevadm trigger --action=add --subsystem-match=wwan; timeout 70 /usr/sbin/ModemManager --debug`, daneben
 `mmcli -m any`.
 
+## 2.1.2027: SIM entsperrt – ohne Funk
+
+SIM bei ausgeschaltetem Handy eingelegt (Achtung: mit Ladekabel startet das Handy nach `poweroff` sofort neu –
+vorher abziehen). Das Modem startet wie immer in `CFUN=0`, und **die SIM ist schon dort ansprechbar**:
+`AT+CPIN?` → `SIM PIN`, Versuchszähler über `AT+CPINR="SIM PIN"` → `SIM PIN,3,3` (ohne Argument und `AT+CPINR?`
+→ Fehler). Der Flugmodus (`CFUN=4`) ist für die PIN also nicht nötig.
+
+Neues Werkzeug **`redmi-modem.py pin`** (Aufruf mit `ssh -t`):
+
+- prüft `AT+CPIN?` – bei `READY` nichts zu tun, bei `PUK` verweigert es;
+- zeigt die verbleibenden Versuche und **sendet nicht, wenn nur noch einer übrig ist**;
+- fragt die PIN verdeckt ab (`getpass`), prüft 4–8 Ziffern, schaltet vorher das Echo ab (`ATE0`) und zeigt
+  nur `OK`/Fehlercode – die PIN erscheint nirgends, auch nicht in Logs. Genau ein Versuch pro Aufruf.
+
+Ergebnis: `PIN gesendet -> OK`, `+CPIN: READY`, Zähler wieder `3,3`, **`CFUN: 0` die ganze Zeit**.
+Nach jedem Neustart will die SIM die PIN erneut (normal).
+
+Außerdem: `redmi-modem.py flugmodus` / `minimal` setzen `CFUN=4` bzw. `0` (Funk bleibt in beiden aus); Funk an
+gibt es im Werkzeug absichtlich nicht. Die Maskierung erfasst jetzt jede Ziffernfolge ab 10 Stellen (IMEI, IMSI,
+ICCID, Rufnummern).
+
+Erste Blicke auf die SIM, ohne Funk: SMS-Speicher `+CPMS: "SM",0,10,…` (leer, 10 Plätze), `+CMGF: 0` (PDU-Modus),
+SMS-Zentrale hinterlegt (`AT+CSCA?`, UCS2-Hex).
+
 ## Offen / nächste Schritte
 
 1. ~~Dateiversatz der `modem`-Daten~~ ✅ 11.10.: ganze Datei ab 0 nach `0x8B000000` (s. o.).
@@ -613,6 +637,7 @@ nächste bewusste Schritt, zusammen mit der SIM. Von Hand testen (IMEI maskieren
    1.1.2027: ✅ `lte_nv` wird quittiert, ohne zu schreiben (`redmi-nvquittung`).
    2.1.2027: ✅ `lte_time` beantwortet (`redmi-zeitdienst`).
    2.1.2027: ✅ ModemManager erkennt das Modem (von Hand, ohne SIM; sprd-Kanäle per udev ausgenommen).
-   Offen: SIM und ModemManager freigeben (bewusst, wegen CFUN),
+   2.1.2027: ✅ SIM bei `CFUN=0` entsperrt (`redmi-modem.py pin`).
+   Offen: ModemManager freigeben und Funk an (`CFUN=1`) – bewusst, eigene Entscheidung; PIN-Fenster am Desktop,
    Test auf Handy 1.
 
